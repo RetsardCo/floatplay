@@ -1,5 +1,6 @@
 """Generate FloatPlay's multi-size crisp pixel-cat application icon (assets/icon.ico)."""
 
+import argparse
 import io
 import os
 import struct
@@ -256,6 +257,14 @@ def make_contact_sheet(images: list[Image.Image], out_path: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate FloatPlay application icon.")
+    parser.add_argument(
+        "--preview-dir",
+        default=None,
+        help="Optional directory for PNG preview and contact sheet output.",
+    )
+    args = parser.parse_args()
+
     validate_sprites()
     # Ordered small -> large: (size, inset, radius, rim, sprite_rows, ox, oy, scale)
     specs = [
@@ -273,16 +282,15 @@ def main() -> None:
     ico_path = os.path.join(repo_root, "assets", "icon.ico")
     pack_ico(images, ico_path)
 
-    artifact_dir = (
-        r"C:\Users\Kurados\.t3\userdata\providers\antigravity"
-        r"\743f2a5a9362b14abad59f0671039725314f7333c3d03530ffb94edfb4766da8"
-        r"\antigravity-acp\brain\ed317888-8416-4bf5-a937-b19e8ab2929e"
-    )
-    brand_png = os.path.join(artifact_dir, "brand_icon.png")
-    sheet_png = os.path.join(artifact_dir, "scratch", "icon_contact_sheet.png")
-    images[-1].save(brand_png, format="PNG")
-    make_contact_sheet(images, sheet_png)
-    print(f"Wrote {ico_path} ({os.path.getsize(ico_path)} bytes), preview {brand_png}, sheet {sheet_png}")
+    if args.preview_dir:
+        os.makedirs(args.preview_dir, exist_ok=True)
+        brand_png = os.path.join(args.preview_dir, "brand_icon.png")
+        sheet_png = os.path.join(args.preview_dir, "icon_contact_sheet.png")
+        images[-1].save(brand_png, format="PNG")
+        make_contact_sheet(images, sheet_png)
+        print(f"Wrote {ico_path} ({os.path.getsize(ico_path)} bytes), preview {brand_png}, sheet {sheet_png}")
+    else:
+        print(f"Wrote {ico_path} ({os.path.getsize(ico_path)} bytes)")
 
 
 if __name__ == "__main__":
