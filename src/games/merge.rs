@@ -10,15 +10,37 @@ use crate::save::{Reader, SaveError, Writer};
 use crate::ui::chrome::TITLEBAR_H;
 use crate::ui::theme;
 
-pub const MERGE_W: u32 = 340;
-pub const MERGE_H: u32 = 400;
+pub const MERGE_W: u32 = 376;
+pub const MERGE_H: u32 = 436;
 
-const BOARD_X: f32 = 20.0;
-const BOARD_Y: f32 = 88.0;
-const BOARD_W: f32 = 300.0;
+const BOARD_X: f32 = 16.0;
+const BOARD_Y: f32 = 84.0;
+const BOARD_W: f32 = 344.0;
+const BOARD_CX: f32 = BOARD_X + BOARD_W * 0.5;
+const BOARD_CY: f32 = BOARD_Y + BOARD_W * 0.5;
 const BOARD_PAD: f32 = 8.0;
 const CELL_GAP: f32 = 8.0;
-const CELL_SIZE: f32 = 65.0; // 8 + 4*65 + 3*8 + 8 = 300
+const CELL_SIZE: f32 = 76.0; // 8 + 4*76 + 3*8 + 8 = 344
+
+const HUD_Y: f32 = 41.0;
+const HUD_H: f32 = 34.0;
+const SCORE_X: f32 = 148.0;
+const CARD_W: f32 = 70.0;
+const BEST_X: f32 = 224.0;
+const UNDO_X: f32 = 300.0;
+const NEW_X: f32 = 332.0;
+const HUD_BTN_W: f32 = 28.0;
+
+const BANNER_X: f32 = BOARD_CX - 124.0;
+const BANNER_Y: f32 = BOARD_CY - 49.0;
+const BANNER_W: f32 = 248.0;
+const BANNER_H: f32 = 98.0;
+const BANNER_BTN_Y: f32 = BANNER_Y + 52.0;
+const BANNER_BTN_W: f32 = 104.0;
+const BANNER_BTN_H: f32 = 28.0;
+const BANNER_LEFT_X: f32 = BOARD_CX - 110.0;
+const BANNER_RIGHT_X: f32 = BOARD_CX + 6.0;
+const BANNER_SINGLE_X: f32 = BOARD_CX - BANNER_BTN_W * 0.5;
 
 const ANIM_SECS: f32 = 0.12;
 
@@ -202,19 +224,21 @@ impl MergeGame {
     }
 
     fn hit_test_ui(&self, x: f32, y: f32) -> Option<MergeHover> {
-        if (self.won_banner || self.game_over) && (198.0..=226.0).contains(&y) {
-            if (62.0..=164.0).contains(&x) {
+        if (self.won_banner || self.game_over)
+            && (BANNER_BTN_Y..=BANNER_BTN_Y + BANNER_BTN_H).contains(&y)
+        {
+            if (BANNER_LEFT_X..=BANNER_LEFT_X + BANNER_BTN_W).contains(&x) {
                 return Some(MergeHover::BannerKeepGoing);
             }
-            if (176.0..=278.0).contains(&x) {
+            if (BANNER_RIGHT_X..=BANNER_RIGHT_X + BANNER_BTN_W).contains(&x) {
                 return Some(MergeHover::BannerNewGame);
             }
         }
-        if (42.0..=76.0).contains(&y) {
-            if (273.0..=297.0).contains(&x) && self.undo_state.is_some() {
+        if (HUD_Y..=HUD_Y + HUD_H).contains(&y) {
+            if (UNDO_X..=UNDO_X + HUD_BTN_W).contains(&x) && self.undo_state.is_some() {
                 return Some(MergeHover::Undo);
             }
-            if (301.0..=325.0).contains(&x) {
+            if (NEW_X..=NEW_X + HUD_BTN_W).contains(&x) {
                 return Some(MergeHover::NewGame);
             }
         }
@@ -314,12 +338,12 @@ impl Game for MergeGame {
         let h = canvas.logical_height();
         canvas.fill_rect(0.0, TITLEBAR_H + 1.0, w, h - TITLEBAR_H - 1.0, theme::BG);
 
-        // HUD header row (y = 40..78)
+        // HUD header row (y = 40..76)
         text.draw(
             canvas,
             "2048",
-            20.0,
-            41.0,
+            BOARD_X,
+            HUD_Y - 1.0,
             21.0,
             FontWeight::SemiBold,
             theme::TEXT,
@@ -328,8 +352,8 @@ impl Game for MergeGame {
         text.draw(
             canvas,
             "Brain Merge",
-            21.0,
-            65.0,
+            BOARD_X + 1.0,
+            HUD_Y + 23.0,
             9.5,
             FontWeight::Regular,
             theme::MUTED,
@@ -337,13 +361,22 @@ impl Game for MergeGame {
         );
 
         // SCORE card
-        canvas.fill_rounded_rect(132.0, 42.0, 64.0, 34.0, 7.0, theme::SURFACE);
-        canvas.stroke_rounded_rect_alpha(132.0, 42.0, 64.0, 34.0, 7.0, 1.0, theme::BORDER, 160);
+        canvas.fill_rounded_rect(SCORE_X, HUD_Y, CARD_W, HUD_H, 7.0, theme::SURFACE);
+        canvas.stroke_rounded_rect_alpha(
+            SCORE_X,
+            HUD_Y,
+            CARD_W,
+            HUD_H,
+            7.0,
+            1.0,
+            theme::BORDER,
+            160,
+        );
         text.draw_centered(
             canvas,
             "SCORE",
-            164.0,
-            51.0,
+            SCORE_X + CARD_W * 0.5,
+            HUD_Y + 9.0,
             8.5,
             FontWeight::SemiBold,
             theme::MUTED,
@@ -352,8 +385,8 @@ impl Game for MergeGame {
         text.draw_centered(
             canvas,
             &self.score.to_string(),
-            164.0,
-            65.0,
+            SCORE_X + CARD_W * 0.5,
+            HUD_Y + 23.0,
             12.5,
             FontWeight::SemiBold,
             theme::TEXT,
@@ -361,13 +394,22 @@ impl Game for MergeGame {
         );
 
         // BEST card
-        canvas.fill_rounded_rect(202.0, 42.0, 64.0, 34.0, 7.0, theme::SURFACE);
-        canvas.stroke_rounded_rect_alpha(202.0, 42.0, 64.0, 34.0, 7.0, 1.0, theme::BORDER, 160);
+        canvas.fill_rounded_rect(BEST_X, HUD_Y, CARD_W, HUD_H, 7.0, theme::SURFACE);
+        canvas.stroke_rounded_rect_alpha(
+            BEST_X,
+            HUD_Y,
+            CARD_W,
+            HUD_H,
+            7.0,
+            1.0,
+            theme::BORDER,
+            160,
+        );
         text.draw_centered(
             canvas,
             "BEST",
-            234.0,
-            51.0,
+            BEST_X + CARD_W * 0.5,
+            HUD_Y + 9.0,
             8.5,
             FontWeight::SemiBold,
             theme::MUTED,
@@ -376,8 +418,8 @@ impl Game for MergeGame {
         text.draw_centered(
             canvas,
             &self.best.to_string(),
-            234.0,
-            65.0,
+            BEST_X + CARD_W * 0.5,
+            HUD_Y + 23.0,
             12.5,
             FontWeight::SemiBold,
             theme::TEXT,
@@ -391,13 +433,22 @@ impl Game for MergeGame {
         } else {
             theme::SURFACE
         };
-        canvas.fill_rounded_rect(273.0, 42.0, 24.0, 34.0, 7.0, undo_bg);
-        canvas.stroke_rounded_rect_alpha(273.0, 42.0, 24.0, 34.0, 7.0, 1.0, theme::BORDER, 160);
+        canvas.fill_rounded_rect(UNDO_X, HUD_Y, HUD_BTN_W, HUD_H, 7.0, undo_bg);
+        canvas.stroke_rounded_rect_alpha(
+            UNDO_X,
+            HUD_Y,
+            HUD_BTN_W,
+            HUD_H,
+            7.0,
+            1.0,
+            theme::BORDER,
+            160,
+        );
         text.draw_centered(
             canvas,
             "↺",
-            285.0,
-            59.0,
+            UNDO_X + HUD_BTN_W * 0.5,
+            HUD_Y + HUD_H * 0.5,
             13.0,
             FontWeight::SemiBold,
             if can_undo { theme::TEXT } else { theme::MUTED },
@@ -410,13 +461,22 @@ impl Game for MergeGame {
         } else {
             theme::SURFACE
         };
-        canvas.fill_rounded_rect(301.0, 42.0, 24.0, 34.0, 7.0, new_bg);
-        canvas.stroke_rounded_rect_alpha(301.0, 42.0, 24.0, 34.0, 7.0, 1.0, theme::BORDER, 160);
+        canvas.fill_rounded_rect(NEW_X, HUD_Y, HUD_BTN_W, HUD_H, 7.0, new_bg);
+        canvas.stroke_rounded_rect_alpha(
+            NEW_X,
+            HUD_Y,
+            HUD_BTN_W,
+            HUD_H,
+            7.0,
+            1.0,
+            theme::BORDER,
+            160,
+        );
         text.draw_centered(
             canvas,
             "↻",
-            313.0,
-            59.0,
+            NEW_X + HUD_BTN_W * 0.5,
+            HUD_Y + HUD_H * 0.5,
             13.0,
             FontWeight::SemiBold,
             theme::TEXT_DIM,
@@ -487,6 +547,10 @@ impl Game for MergeGame {
 
         // Overlays (Paused / 2048 Banner / Game Over)
         if self.paused {
+            let pause_w = 184.0;
+            let pause_h = 50.0;
+            let pause_x = BOARD_CX - pause_w * 0.5;
+            let pause_y = BOARD_CY - pause_h * 0.5;
             canvas.fill_rounded_rect_alpha(
                 BOARD_X,
                 BOARD_Y,
@@ -496,12 +560,20 @@ impl Game for MergeGame {
                 0x0010_1014,
                 175,
             );
-            canvas.fill_rounded_rect_alpha(82.0, 210.0, 176.0, 50.0, 10.0, 0x0024_2428, 240);
+            canvas.fill_rounded_rect_alpha(
+                pause_x,
+                pause_y,
+                pause_w,
+                pause_h,
+                10.0,
+                0x0024_2428,
+                240,
+            );
             canvas.stroke_rounded_rect_alpha(
-                82.0,
-                210.0,
-                176.0,
-                50.0,
+                pause_x,
+                pause_y,
+                pause_w,
+                pause_h,
                 10.0,
                 1.0,
                 theme::BORDER,
@@ -510,8 +582,8 @@ impl Game for MergeGame {
             text.draw_centered(
                 canvas,
                 "Paused",
-                170.0,
-                227.0,
+                BOARD_CX,
+                pause_y + 17.0,
                 13.0,
                 FontWeight::SemiBold,
                 theme::TEXT,
@@ -520,8 +592,8 @@ impl Game for MergeGame {
             text.draw_centered(
                 canvas,
                 "Press any key or click to resume",
-                170.0,
-                245.0,
+                BOARD_CX,
+                pause_y + 35.0,
                 10.0,
                 FontWeight::Regular,
                 theme::TEXT_DIM,
@@ -537,12 +609,20 @@ impl Game for MergeGame {
                 0x0012_1216,
                 195,
             );
-            canvas.fill_rounded_rect_alpha(48.0, 146.0, 244.0, 96.0, 12.0, 0x0022_2227, 252);
+            canvas.fill_rounded_rect_alpha(
+                BANNER_X,
+                BANNER_Y,
+                BANNER_W,
+                BANNER_H,
+                12.0,
+                0x0022_2227,
+                252,
+            );
             canvas.stroke_rounded_rect_alpha(
-                48.0,
-                146.0,
-                244.0,
-                96.0,
+                BANNER_X,
+                BANNER_Y,
+                BANNER_W,
+                BANNER_H,
                 12.0,
                 1.0,
                 theme::BORDER,
@@ -561,8 +641,8 @@ impl Game for MergeGame {
             text.draw_centered(
                 canvas,
                 title,
-                170.0,
-                166.0,
+                BOARD_CX,
+                BANNER_Y + 20.0,
                 14.5,
                 FontWeight::SemiBold,
                 title_col,
@@ -572,8 +652,8 @@ impl Game for MergeGame {
             text.draw_centered(
                 canvas,
                 &sub,
-                170.0,
-                184.0,
+                BOARD_CX,
+                BANNER_Y + 38.0,
                 11.0,
                 FontWeight::Regular,
                 theme::TEXT_DIM,
@@ -587,12 +667,19 @@ impl Game for MergeGame {
                 } else {
                     theme::SURFACE
                 };
-                canvas.fill_rounded_rect(62.0, 198.0, 102.0, 28.0, 7.0, l_bg);
+                canvas.fill_rounded_rect(
+                    BANNER_LEFT_X,
+                    BANNER_BTN_Y,
+                    BANNER_BTN_W,
+                    BANNER_BTN_H,
+                    7.0,
+                    l_bg,
+                );
                 canvas.stroke_rounded_rect_alpha(
-                    62.0,
-                    198.0,
-                    102.0,
-                    28.0,
+                    BANNER_LEFT_X,
+                    BANNER_BTN_Y,
+                    BANNER_BTN_W,
+                    BANNER_BTN_H,
                     7.0,
                     1.0,
                     theme::BORDER,
@@ -601,8 +688,8 @@ impl Game for MergeGame {
                 text.draw_centered(
                     canvas,
                     left_label,
-                    113.0,
-                    212.0,
+                    BANNER_LEFT_X + BANNER_BTN_W * 0.5,
+                    BANNER_BTN_Y + BANNER_BTN_H * 0.5,
                     11.0,
                     FontWeight::SemiBold,
                     theme::TEXT,
@@ -614,12 +701,19 @@ impl Game for MergeGame {
                 } else {
                     theme::ACCENT
                 };
-                canvas.fill_rounded_rect(176.0, 198.0, 102.0, 28.0, 7.0, r_bg);
+                canvas.fill_rounded_rect(
+                    BANNER_RIGHT_X,
+                    BANNER_BTN_Y,
+                    BANNER_BTN_W,
+                    BANNER_BTN_H,
+                    7.0,
+                    r_bg,
+                );
                 text.draw_centered(
                     canvas,
                     "New game",
-                    227.0,
-                    212.0,
+                    BANNER_RIGHT_X + BANNER_BTN_W * 0.5,
+                    BANNER_BTN_Y + BANNER_BTN_H * 0.5,
                     11.0,
                     FontWeight::SemiBold,
                     theme::ACCENT_FG,
@@ -631,12 +725,19 @@ impl Game for MergeGame {
                 } else {
                     theme::ACCENT
                 };
-                canvas.fill_rounded_rect(119.0, 198.0, 102.0, 28.0, 7.0, r_bg);
+                canvas.fill_rounded_rect(
+                    BANNER_SINGLE_X,
+                    BANNER_BTN_Y,
+                    BANNER_BTN_W,
+                    BANNER_BTN_H,
+                    7.0,
+                    r_bg,
+                );
                 text.draw_centered(
                     canvas,
                     "Try again",
-                    170.0,
-                    212.0,
+                    BANNER_SINGLE_X + BANNER_BTN_W * 0.5,
+                    BANNER_BTN_Y + BANNER_BTN_H * 0.5,
                     11.0,
                     FontWeight::SemiBold,
                     theme::ACCENT_FG,
@@ -731,8 +832,8 @@ impl Game for MergeGame {
                     let can_undo = self.undo_state.is_some();
                     if self.game_over
                         && !can_undo
-                        && (198.0..=226.0).contains(&y)
-                        && (119.0..=221.0).contains(&x)
+                        && (BANNER_BTN_Y..=BANNER_BTN_Y + BANNER_BTN_H).contains(&y)
+                        && (BANNER_SINGLE_X..=BANNER_SINGLE_X + BANNER_BTN_W).contains(&x)
                     {
                         self.new_game();
                         res.request_save = true;

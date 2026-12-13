@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"FPLY";
-pub const SAVE_VERSION: u16 = 2;
+pub const SAVE_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
@@ -34,7 +34,6 @@ impl Writer {
         self.buf.push(u8::from(v));
     }
 
-    #[cfg(test)]
     pub fn write_u16(&mut self, v: u16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -47,7 +46,6 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    #[cfg(test)]
     pub fn write_u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -97,7 +95,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    #[cfg(test)]
     pub fn read_u16(&mut self) -> Result<u16, SaveError> {
         let b: [u8; 2] = self
             .take(2)?
@@ -122,7 +119,6 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes(b))
     }
 
-    #[cfg(test)]
     pub fn read_u64(&mut self) -> Result<u64, SaveError> {
         let b: [u8; 8] = self
             .take(8)?
@@ -211,6 +207,11 @@ pub fn decode_envelope(raw: &[u8]) -> Result<(u16, &[u8]), SaveError> {
 
 pub fn default_save_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("FloatPlay").join("state.bin"))
+}
+
+pub fn custom_puzzle_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("FloatPlay").join("custom_puzzle.jpg"))
 }
 
 pub fn save_atomic(path: &Path, payload: &[u8]) -> Result<(), SaveError> {
@@ -302,6 +303,21 @@ mod tests {
         raw.extend_from_slice(&crc.to_le_bytes());
         let (ver, decoded) = decode_envelope(&raw).expect("v1 save should decode");
         assert_eq!(ver, 1);
+        assert_eq!(decoded, &payload);
+    }
+
+    #[test]
+    fn v2_envelope_decodes_cleanly() {
+        let payload = [9u8, 8, 7, 6, 5];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.extend_from_slice(&2u16.to_le_bytes());
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        let crc = fnv1a_32(&raw[4..]);
+        raw.extend_from_slice(&crc.to_le_bytes());
+        let (ver, decoded) = decode_envelope(&raw).expect("v2 save should decode");
+        assert_eq!(ver, 2);
         assert_eq!(decoded, &payload);
     }
 }

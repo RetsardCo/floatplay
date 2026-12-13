@@ -65,10 +65,12 @@ const CMD_TOGGLE_PIN: u32 = 1005;
 const CMD_TOGGLE_AUTOSTART: u32 = 1006;
 const CMD_QUIT: u32 = 1007;
 const CMD_TOGGLE_GHOST: u32 = 1008;
+const CMD_GAME_CHESS: u32 = 1009;
 const CMD_OPACITY_100: u32 = 1010;
 const CMD_OPACITY_75: u32 = 1011;
 const CMD_OPACITY_50: u32 = 1012;
 const CMD_OPACITY_30: u32 = 1013;
+const CMD_CHOOSE_PUZZLE_IMAGE: u32 = 1014;
 
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -376,6 +378,14 @@ fn show_tray_menu(hwnd: HWND, state: &HelperState) {
     append_str(menu, CMD_GAME_RUNNER, "Runner", game == 0);
     append_str(menu, CMD_GAME_PUZZLE, "Sliding Puzzle", game == 1);
     append_str(menu, CMD_GAME_MERGE, "2048 Merge", game == 2);
+    append_str(menu, CMD_GAME_CHESS, "Chess", game == 3);
+    append_sep();
+    append_str(
+        menu,
+        CMD_CHOOSE_PUZZLE_IMAGE,
+        "Choose Puzzle Image...",
+        false,
+    );
     append_sep();
     append_str(menu, CMD_TOGGLE_PIN, "Always on top", pinned);
     append_str(
@@ -426,6 +436,8 @@ fn show_tray_menu(hwnd: HWND, state: &HelperState) {
             CMD_GAME_RUNNER => Some(AppEvent::SelectGame(0)),
             CMD_GAME_PUZZLE => Some(AppEvent::SelectGame(1)),
             CMD_GAME_MERGE => Some(AppEvent::SelectGame(2)),
+            CMD_GAME_CHESS => Some(AppEvent::SelectGame(3)),
+            CMD_CHOOSE_PUZZLE_IMAGE => Some(AppEvent::ChoosePuzzleImage),
             CMD_TOGGLE_PIN => Some(AppEvent::TogglePin),
             CMD_TOGGLE_GHOST => Some(AppEvent::ToggleGhostMode),
             CMD_OPACITY_100 => Some(AppEvent::SetOpacity(100)),

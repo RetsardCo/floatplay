@@ -1,3 +1,4 @@
+pub mod chess;
 pub mod merge;
 pub mod puzzle;
 pub mod runner;
@@ -15,6 +16,7 @@ pub enum GameId {
     Runner = 0,
     Puzzle = 1,
     Merge = 2,
+    Chess = 3,
 }
 
 impl GameId {
@@ -23,6 +25,7 @@ impl GameId {
             0 => Some(Self::Runner),
             1 => Some(Self::Puzzle),
             2 => Some(Self::Merge),
+            3 => Some(Self::Chess),
             _ => None,
         }
     }
@@ -32,6 +35,7 @@ impl GameId {
             Self::Runner => "Run",
             Self::Puzzle => "Puzzle",
             Self::Merge => "2048",
+            Self::Chess => "Chess",
         }
     }
 }
@@ -53,6 +57,7 @@ pub struct Header {
 pub struct InputResult {
     pub request_save: bool,
     pub pointer_cursor: bool,
+    pub request_pick_image: bool,
 }
 
 #[derive(Debug, Clone)]

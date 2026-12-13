@@ -12,26 +12,40 @@ use crate::games::{AnimationMode, Game, Header, InputEvent, InputResult};
 use crate::gfx::canvas::Canvas;
 use crate::gfx::text::{FontWeight, TextRenderer};
 use crate::rng::Rng;
-use crate::save::{Reader, SaveError, Writer};
+use crate::save::{self, Reader, SaveError, Writer};
 use crate::ui::chrome::TITLEBAR_H;
 use crate::ui::theme;
 
-pub const PUZZLE_W: u32 = 340;
-pub const PUZZLE_H: u32 = 400;
+pub const PUZZLE_W: u32 = 376;
+pub const PUZZLE_H: u32 = 436;
+pub const CUSTOM_PIC_IDX: usize = 4;
 
-const BOARD_X: f32 = 15.0;
-const BOARD_Y: f32 = 40.0;
-const BOARD_W: f32 = 310.0;
+const BOARD_X: f32 = 16.0;
+const BOARD_Y: f32 = 42.0;
+const BOARD_W: f32 = 344.0;
+const BOARD_CX: f32 = BOARD_X + BOARD_W * 0.5;
+const BOARD_CY: f32 = BOARD_Y + BOARD_W * 0.5;
 const INNER_PAD: f32 = 5.0;
 const GRID_X: f32 = BOARD_X + INNER_PAD;
 const GRID_Y: f32 = BOARD_Y + INNER_PAD;
 const GRID_W: f32 = BOARD_W - INNER_PAD * 2.0;
 const TILE_GAP: f32 = 3.0;
 
-const CTRL_Y: f32 = 360.0;
+const CTRL_Y: f32 = 398.0;
 const CTRL_H: f32 = 26.0;
+const SIZE_BTN_W: f32 = 30.0;
+const SIZE_BTN_STEP: f32 = 34.0;
+const PIC_PILL_X: f32 = 122.0;
+const PIC_PILL_W: f32 = 124.0;
+const BROWSE_X: f32 = 252.0;
+const BROWSE_W: f32 = 40.0;
+const PEEK_X: f32 = 297.0;
+const PEEK_W: f32 = 29.0;
+const SHUFFLE_X: f32 = 331.0;
+const SHUFFLE_W: f32 = 29.0;
 
 const SLIDE_ANIM_SECS: f32 = 0.10;
+const TOAST_DURATION_SECS: f32 = 2.2;
 
 static PICTURES: [(&str, &[u8]); 4] = [
     ("Lake", include_bytes!("../../assets/nature_lake.jpg")),
@@ -58,6 +72,7 @@ enum PuzzleHover {
     Size(u8),
     PrevPic,
     NextPic,
+    Browse,
     Peek,
     Shuffle,
     Tile(usize),
@@ -75,6 +90,8 @@ pub struct PuzzleGame {
     paused: bool,
     peek_key: bool,
     peek_mouse: bool,
+    drop_hover: bool,
+    toast: Option<(String, f32)>,
     best_moves: [u32; 3],
     best_secs: [u32; 3],
     decoded: Option<(usize, DecodedImage)>,
@@ -98,6 +115,8 @@ impl PuzzleGame {
             paused: false,
             peek_key: false,
             peek_mouse: false,
+            drop_hover: false,
+            toast: None,
             best_moves: [0; 3],
             best_secs: [0; 3],
             decoded: None,
@@ -108,6 +127,46 @@ impl PuzzleGame {
         };
         g.shuffle_new();
         g
+    }
+
+    fn has_custom_image() -> bool {
+        save::custom_puzzle_path().is_some_and(|p| p.is_file())
+    }
+
+    fn available_picture_count() -> usize {
+        if Self::has_custom_image() {
+            PICTURES.len() + 1
+        } else {
+            PICTURES.len()
+        }
+    }
+
+    fn picture_label(idx: usize) -> &'static str {
+        if idx == CUSTOM_PIC_IDX {
+            "Custom"
+        } else {
+            PICTURES.get(idx).map(|p| p.0).unwrap_or("Lake")
+        }
+    }
+
+    pub fn set_drop_hover(&mut self, hovering: bool) {
+        self.drop_hover = hovering;
+    }
+
+    pub fn show_toast(&mut self, msg: &str) {
+        self.toast = Some((msg.to_string(), TOAST_DURATION_SECS));
+    }
+
+    pub fn on_custom_image_loaded(&mut self) {
+        self.drop_hover = false;
+        self.picture_idx = CUSTOM_PIC_IDX;
+        self.decoded = None;
+        self.ensure_decoded();
+        if self.solved {
+            self.shuffle_new();
+        }
+        self.show_toast("Custom photo loaded");
+        self.save_requested = true;
     }
 
     fn size_index(size: u8) -> usize {
@@ -198,6 +257,11 @@ impl PuzzleGame {
         }
         if let Some(img) = decode_picture(self.picture_idx) {
             self.decoded = Some((self.picture_idx, img));
+        } else if self.picture_idx == CUSTOM_PIC_IDX {
+            self.picture_idx = 0;
+            if let Some(img) = decode_picture(0) {
+                self.decoded = Some((0, img));
+            }
         }
     }
 
@@ -324,21 +388,24 @@ impl PuzzleGame {
         }
 
         for (i, size) in [3u8, 4, 5].iter().enumerate() {
-            let bx = 15.0 + i as f32 * 36.0;
-            if (bx..=bx + 32.0).contains(&x) {
+            let bx = BOARD_X + i as f32 * SIZE_BTN_STEP;
+            if (bx..=bx + SIZE_BTN_W).contains(&x) {
                 return Some(PuzzleHover::Size(*size));
             }
         }
-        if (126.0..=148.0).contains(&x) {
+        if (PIC_PILL_X..=PIC_PILL_X + 22.0).contains(&x) {
             return Some(PuzzleHover::PrevPic);
         }
-        if (228.0..=250.0).contains(&x) {
+        if (PIC_PILL_X + PIC_PILL_W - 22.0..=PIC_PILL_X + PIC_PILL_W).contains(&x) {
             return Some(PuzzleHover::NextPic);
         }
-        if (257.0..=288.0).contains(&x) {
+        if (BROWSE_X..=BROWSE_X + BROWSE_W).contains(&x) {
+            return Some(PuzzleHover::Browse);
+        }
+        if (PEEK_X..=PEEK_X + PEEK_W).contains(&x) {
             return Some(PuzzleHover::Peek);
         }
-        if (294.0..=325.0).contains(&x) {
+        if (SHUFFLE_X..=SHUFFLE_X + SHUFFLE_W).contains(&x) {
             return Some(PuzzleHover::Shuffle);
         }
         None
@@ -361,6 +428,37 @@ impl PuzzleGame {
             self.board = (0..total).collect();
             self.finish_puzzle();
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_set_drop_hover(&mut self, drop_hover: bool) {
+        self.drop_hover = drop_hover;
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_preset_custom(&mut self) {
+        self.grid_size = 4;
+        self.shuffle_new();
+        self.picture_idx = CUSTOM_PIC_IDX;
+        let w = 256u32;
+        let mut pixels = vec![0u32; (w * w) as usize];
+        for y in 0..w {
+            for x in 0..w {
+                let r = 25 + (x * 190) / w;
+                let g = 140 + (y * 90) / w;
+                let b = (195u32).saturating_sub((x * 110) / w);
+                pixels[(y * w + x) as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        self.decoded = Some((
+            CUSTOM_PIC_IDX,
+            DecodedImage {
+                width: w,
+                height: w,
+                pixels,
+            },
+        ));
+        self.show_toast("Custom photo loaded");
     }
 }
 
@@ -385,6 +483,12 @@ impl Game for PuzzleGame {
         if !self.paused && !self.solved && self.moves > 0 {
             self.elapsed_secs += clamped;
             self.timer_accum += clamped;
+        }
+        if let Some((_, rem)) = &mut self.toast {
+            *rem -= clamped;
+            if *rem <= 0.0 {
+                self.toast = None;
+            }
         }
     }
 
@@ -529,10 +633,50 @@ impl Game for PuzzleGame {
             }
         }
 
-        // Overlays on board (Peek pill, Paused, Solved)
-        if self.is_peeking() {
+        // Overlays on board (Drop hover, Peek pill, Paused, Solved)
+        if self.drop_hover {
             canvas.fill_rounded_rect_alpha(
-                GRID_X + 94.0,
+                BOARD_X,
+                BOARD_Y,
+                BOARD_W,
+                BOARD_W,
+                10.0,
+                0x0010_141E,
+                210,
+            );
+            canvas.stroke_rounded_rect_alpha(
+                GRID_X + 6.0,
+                GRID_Y + 6.0,
+                GRID_W - 12.0,
+                GRID_W - 12.0,
+                8.0,
+                2.0,
+                theme::ACCENT,
+                235,
+            );
+            text.draw_centered(
+                canvas,
+                "Drop image for Puzzle",
+                BOARD_CX,
+                BOARD_CY - 10.0,
+                13.5,
+                FontWeight::SemiBold,
+                theme::ACCENT,
+                255,
+            );
+            text.draw_centered(
+                canvas,
+                "JPG · PNG · WebP · BMP · GIF",
+                BOARD_CX,
+                BOARD_CY + 12.0,
+                10.5,
+                FontWeight::Regular,
+                theme::TEXT_DIM,
+                255,
+            );
+        } else if self.is_peeking() {
+            canvas.fill_rounded_rect_alpha(
+                BOARD_CX - 56.0,
                 GRID_Y + 8.0,
                 112.0,
                 22.0,
@@ -543,7 +687,7 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 "Preview (H)",
-                GRID_X + 150.0,
+                BOARD_CX,
                 GRID_Y + 19.0,
                 11.0,
                 FontWeight::SemiBold,
@@ -551,6 +695,8 @@ impl Game for PuzzleGame {
                 255,
             );
         } else if self.paused {
+            let pause_x = BOARD_CX - 92.0;
+            let pause_y = BOARD_CY - 25.0;
             canvas.fill_rounded_rect_alpha(
                 BOARD_X,
                 BOARD_Y,
@@ -560,11 +706,19 @@ impl Game for PuzzleGame {
                 0x0010_131C,
                 175,
             );
-            canvas.fill_rounded_rect_alpha(82.0, 168.0, 176.0, 50.0, 10.0, theme::SURFACE, 244);
+            canvas.fill_rounded_rect_alpha(
+                pause_x,
+                pause_y,
+                184.0,
+                50.0,
+                10.0,
+                theme::SURFACE,
+                244,
+            );
             canvas.stroke_rounded_rect_alpha(
-                82.0,
-                168.0,
-                176.0,
+                pause_x,
+                pause_y,
+                184.0,
                 50.0,
                 10.0,
                 1.0,
@@ -574,8 +728,8 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 "Paused",
-                170.0,
-                185.0,
+                BOARD_CX,
+                pause_y + 17.0,
                 13.0,
                 FontWeight::SemiBold,
                 theme::TEXT,
@@ -584,18 +738,20 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 "Click or yellow button to resume",
-                170.0,
-                203.0,
+                BOARD_CX,
+                pause_y + 35.0,
                 10.0,
                 FontWeight::Regular,
                 theme::TEXT_DIM,
                 255,
             );
         } else if self.solved {
-            canvas.fill_rounded_rect_alpha(38.0, 148.0, 264.0, 88.0, 12.0, theme::BG, 238);
+            let win_x = BOARD_CX - 132.0;
+            let win_y = BOARD_CY - 44.0;
+            canvas.fill_rounded_rect_alpha(win_x, win_y, 264.0, 88.0, 12.0, theme::BG, 238);
             canvas.stroke_rounded_rect_alpha(
-                38.0,
-                148.0,
+                win_x,
+                win_y,
                 264.0,
                 88.0,
                 12.0,
@@ -611,8 +767,8 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 title,
-                170.0,
-                170.0,
+                BOARD_CX,
+                win_y + 22.0,
                 14.5,
                 FontWeight::SemiBold,
                 if self.new_best {
@@ -627,8 +783,8 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 &summary,
-                170.0,
-                193.0,
+                BOARD_CX,
+                win_y + 45.0,
                 12.0,
                 FontWeight::Regular,
                 theme::TEXT,
@@ -637,8 +793,8 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 "Press Space or ↻ for next board",
-                170.0,
-                216.0,
+                BOARD_CX,
+                win_y + 68.0,
                 10.5,
                 FontWeight::Regular,
                 theme::TEXT_DIM,
@@ -646,9 +802,41 @@ impl Game for PuzzleGame {
             );
         }
 
+        if let Some((msg, rem)) = &self.toast {
+            let alpha = if *rem < 0.4 {
+                ((*rem / 0.4).clamp(0.0, 1.0) * 235.0) as u8
+            } else {
+                235
+            };
+            let pill_w = (msg.len() as f32 * 6.5 + 22.0).clamp(116.0, 220.0);
+            let pill_x = BOARD_CX - pill_w * 0.5;
+            let pill_y = GRID_Y + GRID_W - 30.0;
+            canvas.fill_rounded_rect_alpha(pill_x, pill_y, pill_w, 22.0, 11.0, theme::BG, alpha);
+            canvas.stroke_rounded_rect_alpha(
+                pill_x,
+                pill_y,
+                pill_w,
+                22.0,
+                11.0,
+                1.0,
+                theme::ACCENT,
+                alpha,
+            );
+            text.draw_centered(
+                canvas,
+                msg,
+                BOARD_CX,
+                pill_y + 11.0,
+                10.5,
+                FontWeight::SemiBold,
+                theme::ACCENT,
+                alpha,
+            );
+        }
+
         // Bottom control pills
         for (i, size) in [3u8, 4, 5].iter().enumerate() {
-            let bx = 15.0 + i as f32 * 36.0;
+            let bx = BOARD_X + i as f32 * SIZE_BTN_STEP;
             let active = self.grid_size == *size;
             let hovered = self.hover == Some(PuzzleHover::Size(*size));
             let bg = if active {
@@ -658,12 +846,12 @@ impl Game for PuzzleGame {
             } else {
                 theme::SURFACE
             };
-            canvas.fill_rounded_rect(bx, CTRL_Y, 32.0, CTRL_H, 6.0, bg);
+            canvas.fill_rounded_rect(bx, CTRL_Y, SIZE_BTN_W, CTRL_H, 6.0, bg);
             if !active {
                 canvas.stroke_rounded_rect_alpha(
                     bx,
                     CTRL_Y,
-                    32.0,
+                    SIZE_BTN_W,
                     CTRL_H,
                     6.0,
                     1.0,
@@ -675,9 +863,9 @@ impl Game for PuzzleGame {
             text.draw_centered(
                 canvas,
                 &lbl,
-                bx + 16.0,
+                bx + SIZE_BTN_W * 0.5,
                 CTRL_Y + CTRL_H * 0.5,
-                10.5,
+                10.0,
                 if active {
                     FontWeight::SemiBold
                 } else {
@@ -692,12 +880,12 @@ impl Game for PuzzleGame {
             );
         }
 
-        // Picture selector pill: [◀  Lake  ▶]
-        canvas.fill_rounded_rect(126.0, CTRL_Y, 124.0, CTRL_H, 6.0, theme::SURFACE);
+        // Picture selector pill: [◀  Label  ▶]
+        canvas.fill_rounded_rect(PIC_PILL_X, CTRL_Y, PIC_PILL_W, CTRL_H, 6.0, theme::SURFACE);
         canvas.stroke_rounded_rect_alpha(
-            126.0,
+            PIC_PILL_X,
             CTRL_Y,
-            124.0,
+            PIC_PILL_W,
             CTRL_H,
             6.0,
             1.0,
@@ -706,7 +894,7 @@ impl Game for PuzzleGame {
         );
         if self.hover == Some(PuzzleHover::PrevPic) {
             canvas.fill_rounded_rect(
-                127.0,
+                PIC_PILL_X + 1.0,
                 CTRL_Y + 1.0,
                 21.0,
                 CTRL_H - 2.0,
@@ -716,7 +904,7 @@ impl Game for PuzzleGame {
         }
         if self.hover == Some(PuzzleHover::NextPic) {
             canvas.fill_rounded_rect(
-                228.0,
+                PIC_PILL_X + PIC_PILL_W - 22.0,
                 CTRL_Y + 1.0,
                 21.0,
                 CTRL_H - 2.0,
@@ -727,31 +915,64 @@ impl Game for PuzzleGame {
         text.draw_centered(
             canvas,
             "◀",
-            137.0,
+            PIC_PILL_X + 11.0,
             CTRL_Y + CTRL_H * 0.5,
             9.5,
             FontWeight::Regular,
             theme::TEXT_DIM,
             255,
         );
+        let pic_label = Self::picture_label(self.picture_idx);
         text.draw_centered(
             canvas,
-            PICTURES[self.picture_idx].0,
-            188.0,
+            pic_label,
+            PIC_PILL_X + PIC_PILL_W * 0.5,
             CTRL_Y + CTRL_H * 0.5,
             11.0,
             FontWeight::SemiBold,
-            theme::TEXT,
+            if self.picture_idx == CUSTOM_PIC_IDX {
+                theme::ACCENT
+            } else {
+                theme::TEXT
+            },
             255,
         );
         text.draw_centered(
             canvas,
             "▶",
-            239.0,
+            PIC_PILL_X + PIC_PILL_W - 11.0,
             CTRL_Y + CTRL_H * 0.5,
             9.5,
             FontWeight::Regular,
             theme::TEXT_DIM,
+            255,
+        );
+
+        // Browse button [+Img]
+        let browse_bg = if self.hover == Some(PuzzleHover::Browse) {
+            theme::SURFACE_ELEVATED
+        } else {
+            theme::SURFACE
+        };
+        canvas.fill_rounded_rect(BROWSE_X, CTRL_Y, BROWSE_W, CTRL_H, 6.0, browse_bg);
+        canvas.stroke_rounded_rect_alpha(
+            BROWSE_X,
+            CTRL_Y,
+            BROWSE_W,
+            CTRL_H,
+            6.0,
+            1.0,
+            theme::BORDER,
+            180,
+        );
+        text.draw_centered(
+            canvas,
+            "+Img",
+            BROWSE_X + BROWSE_W * 0.5,
+            CTRL_Y + CTRL_H * 0.5,
+            10.0,
+            FontWeight::SemiBold,
+            theme::ACCENT,
             255,
         );
 
@@ -763,12 +984,12 @@ impl Game for PuzzleGame {
         } else {
             theme::SURFACE
         };
-        canvas.fill_rounded_rect(257.0, CTRL_Y, 31.0, CTRL_H, 6.0, peek_bg);
+        canvas.fill_rounded_rect(PEEK_X, CTRL_Y, PEEK_W, CTRL_H, 6.0, peek_bg);
         if !self.is_peeking() {
             canvas.stroke_rounded_rect_alpha(
-                257.0,
+                PEEK_X,
                 CTRL_Y,
-                31.0,
+                PEEK_W,
                 CTRL_H,
                 6.0,
                 1.0,
@@ -779,7 +1000,7 @@ impl Game for PuzzleGame {
         text.draw_centered(
             canvas,
             "H",
-            272.5,
+            PEEK_X + PEEK_W * 0.5,
             CTRL_Y + CTRL_H * 0.5,
             11.0,
             FontWeight::SemiBold,
@@ -797,12 +1018,21 @@ impl Game for PuzzleGame {
         } else {
             theme::SURFACE
         };
-        canvas.fill_rounded_rect(294.0, CTRL_Y, 31.0, CTRL_H, 6.0, shuf_bg);
-        canvas.stroke_rounded_rect_alpha(294.0, CTRL_Y, 31.0, CTRL_H, 6.0, 1.0, theme::BORDER, 180);
+        canvas.fill_rounded_rect(SHUFFLE_X, CTRL_Y, SHUFFLE_W, CTRL_H, 6.0, shuf_bg);
+        canvas.stroke_rounded_rect_alpha(
+            SHUFFLE_X,
+            CTRL_Y,
+            SHUFFLE_W,
+            CTRL_H,
+            6.0,
+            1.0,
+            theme::BORDER,
+            180,
+        );
         text.draw_centered(
             canvas,
             "↻",
-            309.5,
+            SHUFFLE_X + SHUFFLE_W * 0.5,
             CTRL_Y + CTRL_H * 0.5,
             12.5,
             FontWeight::SemiBold,
@@ -890,16 +1120,21 @@ impl Game for PuzzleGame {
                         }
                     }
                     Some(PuzzleHover::PrevPic) => {
-                        self.picture_idx = (self.picture_idx + PICTURES.len() - 1) % PICTURES.len();
+                        let count = Self::available_picture_count();
+                        self.picture_idx = (self.picture_idx + count - 1) % count;
                         self.decoded = None;
                         self.ensure_decoded();
                         res.request_save = true;
                     }
                     Some(PuzzleHover::NextPic) => {
-                        self.picture_idx = (self.picture_idx + 1) % PICTURES.len();
+                        let count = Self::available_picture_count();
+                        self.picture_idx = (self.picture_idx + 1) % count;
                         self.decoded = None;
                         self.ensure_decoded();
                         res.request_save = true;
+                    }
+                    Some(PuzzleHover::Browse) => {
+                        res.request_pick_image = true;
                     }
                     Some(PuzzleHover::Peek) => {
                         self.peek_mouse = true;
@@ -921,6 +1156,8 @@ impl Game for PuzzleGame {
     fn animation_mode(&self) -> AnimationMode {
         if self.anim.is_some() {
             AnimationMode::Active
+        } else if self.toast.is_some() {
+            AnimationMode::Slow(Duration::from_millis(120))
         } else if !self.paused && !self.solved && self.moves > 0 {
             AnimationMode::Slow(Duration::from_millis(500))
         } else {
@@ -992,9 +1229,12 @@ impl Game for PuzzleGame {
         if !(3..=5).contains(&grid_size) {
             return Err(SaveError::InvalidData);
         }
-        let pic = r.read_u8()? as usize;
-        if pic >= PICTURES.len() {
+        let mut pic = r.read_u8()? as usize;
+        if pic > CUSTOM_PIC_IDX {
             return Err(SaveError::InvalidData);
+        }
+        if pic == CUSTOM_PIC_IDX && !Self::has_custom_image() {
+            pic = 0;
         }
         let moves = r.read_u32()?;
         let elapsed_secs = r.read_f32()?.max(0.0);
@@ -1034,7 +1274,14 @@ impl Game for PuzzleGame {
 }
 
 fn decode_picture(idx: usize) -> Option<DecodedImage> {
-    let bytes = PICTURES.get(idx)?.1;
+    let owned: Vec<u8>;
+    let bytes: &[u8] = if idx == CUSTOM_PIC_IDX {
+        let path = save::custom_puzzle_path()?;
+        owned = std::fs::read(path).ok()?;
+        &owned
+    } else {
+        PICTURES.get(idx)?.1
+    };
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
     let rgb = decoder.decode().ok()?;

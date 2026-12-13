@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use softbuffer::{Context, Surface};
@@ -15,14 +15,15 @@ use winit::platform::windows::{Color, CornerPreference, WindowAttributesExtWindo
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
+use crate::games::chess::ChessGame;
 use crate::games::merge::MergeGame;
 use crate::games::puzzle::PuzzleGame;
 use crate::games::runner::RunnerGame;
-use crate::games::{AnimationMode, Game, GameId, InputEvent};
+use crate::games::{AnimationMode, Game, GameId, InputEvent, InputResult};
 use crate::gfx::canvas::Canvas;
 use crate::gfx::text::TextRenderer;
-use crate::platform::AppEvent;
 use crate::platform::win::{self, TrayMenuState, WinPlatform};
+use crate::platform::{AppEvent, CustomImageOutcome};
 use crate::save::{self, Reader, SaveError, Writer};
 use crate::ui::chrome::{self, ChromeHit};
 use crate::ui::theme;
@@ -55,6 +56,7 @@ pub struct App {
     runner: RunnerGame,
     puzzle: PuzzleGame,
     merge: MergeGame,
+    chess: ChessGame,
     canvas: Canvas,
     text: TextRenderer,
     window: Option<Rc<Window>>,
@@ -62,6 +64,7 @@ pub struct App {
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     platform: Option<WinPlatform>,
     menu_state: Arc<TrayMenuState>,
+    import_in_progress: Arc<AtomicBool>,
     proxy: EventLoopProxy<AppEvent>,
     #[cfg(debug_assertions)]
     show_debug: bool,
@@ -101,6 +104,7 @@ impl App {
             runner: RunnerGame::new(),
             puzzle: PuzzleGame::new(),
             merge: MergeGame::new(),
+            chess: ChessGame::new(),
             canvas: Canvas::new(520, 180, 1.0),
             text: TextRenderer::new(),
             window: None,
@@ -108,6 +112,7 @@ impl App {
             surface: None,
             platform: None,
             menu_state,
+            import_in_progress: Arc::new(AtomicBool::new(false)),
             proxy,
             #[cfg(debug_assertions)]
             show_debug: false,
@@ -139,13 +144,72 @@ impl App {
             .store(self.active_game as u8, Ordering::Relaxed);
     }
 
-    fn sync_transparency(&self) {
+    fn main_hwnd_raw(&self) -> isize {
         if let Some(w) = &self.window
             && let Ok(handle) = w.window_handle()
             && let RawWindowHandle::Win32(h) = handle.as_raw()
         {
-            win::apply_transparency(h.hwnd.get(), self.opacity_pct, self.ghost_mode);
+            return h.hwnd.get();
         }
+        0
+    }
+
+    fn sync_transparency(&self) {
+        let hwnd = self.main_hwnd_raw();
+        if hwnd != 0 {
+            win::apply_transparency(hwnd, self.opacity_pct, self.ghost_mode);
+        }
+    }
+
+    fn launch_image_worker(&self, mode_flag: &'static str, arg: String) {
+        if self.import_in_progress.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            self.import_in_progress.store(false, Ordering::SeqCst);
+            let _ = self
+                .proxy
+                .send_event(AppEvent::CustomImageResult(CustomImageOutcome::Failed));
+            return;
+        };
+        let busy = self.import_in_progress.clone();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("floatplay-img-pick".into())
+            .spawn(move || {
+                let code = std::process::Command::new(exe)
+                    .arg(mode_flag)
+                    .arg(arg)
+                    .status()
+                    .ok()
+                    .and_then(|s| s.code());
+                busy.store(false, Ordering::SeqCst);
+                let outcome = match code {
+                    Some(0) => CustomImageOutcome::Loaded,
+                    Some(2) => CustomImageOutcome::Cancelled,
+                    _ => CustomImageOutcome::Failed,
+                };
+                let _ = proxy.send_event(AppEvent::CustomImageResult(outcome));
+            });
+        if spawned.is_err() {
+            self.import_in_progress.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn maybe_kick_chess_ai(&mut self) {
+        if self.visible && self.active_game == GameId::Chess && self.chess.takes_pending_ai() {
+            self.chess.maybe_spawn_ai(&self.proxy);
+        }
+    }
+
+    fn handle_game_input_result(&mut self, res: InputResult) {
+        if res.request_pick_image {
+            self.launch_image_worker("--pick-image", self.main_hwnd_raw().to_string());
+        }
+        if res.request_save || self.active_game_mut().take_save_requested() {
+            self.save_to_disk();
+        }
+        self.maybe_kick_chess_ai();
     }
 
     fn active_game_ref(&self) -> &dyn Game {
@@ -153,6 +217,7 @@ impl App {
             GameId::Runner => &self.runner,
             GameId::Puzzle => &self.puzzle,
             GameId::Merge => &self.merge,
+            GameId::Chess => &self.chess,
         }
     }
 
@@ -161,6 +226,7 @@ impl App {
             GameId::Runner => &mut self.runner,
             GameId::Puzzle => &mut self.puzzle,
             GameId::Merge => &mut self.merge,
+            GameId::Chess => &mut self.chess,
         }
     }
 
@@ -186,6 +252,7 @@ impl App {
         self.merge.save(&mut w);
         w.write_u8(self.opacity_pct);
         w.write_bool(self.ghost_mode);
+        self.chess.save(&mut w);
         save::save_atomic(path, &w.into_bytes())
     }
 
@@ -211,6 +278,9 @@ impl App {
         } else {
             (100, false)
         };
+        if version >= 3 {
+            self.chess.load(&mut r)?;
+        }
         self.active_game = active_game;
         self.pinned = pinned;
         self.saved_pos = saved_pos;
@@ -230,6 +300,7 @@ impl App {
         self.sync_menu_state();
         if show {
             self.active_game_mut().on_activate();
+            self.maybe_kick_chess_ai();
             self.last_tick = Instant::now();
             self.render_current();
             if let Some(w) = &self.window {
@@ -245,6 +316,7 @@ impl App {
             self.runner.pause();
             self.puzzle.pause();
             self.puzzle.on_deactivate();
+            self.chess.on_deactivate();
             self.save_to_disk();
             if let Some(w) = &self.window {
                 w.set_visible(false);
@@ -260,6 +332,7 @@ impl App {
         self.active_game_mut().on_deactivate();
         self.active_game = next;
         self.active_game_mut().on_activate();
+        self.maybe_kick_chess_ai();
         self.sync_menu_state();
 
         let (lw, lh) = self.active_game_ref().logical_size();
@@ -314,6 +387,7 @@ impl App {
             GameId::Runner => self.runner.render(&mut self.canvas, &mut self.text),
             GameId::Puzzle => self.puzzle.render(&mut self.canvas, &mut self.text),
             GameId::Merge => self.merge.render(&mut self.canvas, &mut self.text),
+            GameId::Chess => self.chess.render(&mut self.canvas, &mut self.text),
         }
         chrome::render_chrome(
             &mut self.canvas,
@@ -477,7 +551,7 @@ impl ApplicationHandler<AppEvent> for App {
             .with_resizable(false)
             .with_window_level(level)
             .with_skip_taskbar(true)
-            .with_drag_and_drop(false)
+            .with_drag_and_drop(true)
             .with_undecorated_shadow(false)
             .with_corner_preference(CornerPreference::Round)
             .with_border_color(Some(Color::from_rgb(0x33, 0x3B, 0x52)))
@@ -518,6 +592,7 @@ impl ApplicationHandler<AppEvent> for App {
 
         if !self.start_hidden {
             self.active_game_mut().on_activate();
+            self.maybe_kick_chess_ai();
             self.render_current();
             window.set_visible(true);
             if self.ghost_mode || self.opacity_pct < 100 {
@@ -572,6 +647,54 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::ToggleAutostart => {
                 let enabled = win::is_autostart_enabled();
                 let _ = win::set_autostart(!enabled);
+            }
+            AppEvent::ChoosePuzzleImage => {
+                self.launch_image_worker("--pick-image", self.main_hwnd_raw().to_string());
+            }
+            AppEvent::CustomImageResult(outcome) => match outcome {
+                CustomImageOutcome::Loaded => {
+                    self.switch_game(GameId::Puzzle);
+                    self.puzzle.on_custom_image_loaded();
+                    if !self.visible {
+                        self.set_visible(true);
+                    }
+                    self.save_to_disk();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                CustomImageOutcome::Cancelled => {
+                    if self.visible
+                        && let Some(w) = &self.window
+                    {
+                        w.request_redraw();
+                    }
+                }
+                CustomImageOutcome::Failed => {
+                    self.switch_game(GameId::Puzzle);
+                    self.puzzle.show_toast("Could not load image");
+                    if !self.visible {
+                        self.set_visible(true);
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            },
+            AppEvent::ChessAiResult {
+                generation,
+                best_move,
+                tt,
+            } => {
+                self.chess.apply_ai_result(generation, best_move, tt);
+                if self.chess.take_save_requested() {
+                    self.save_to_disk();
+                }
+                if self.visible
+                    && let Some(w) = &self.window
+                {
+                    w.request_redraw();
+                }
             }
             AppEvent::SaveAndQuit => {
                 self.save_to_disk();
@@ -714,9 +837,7 @@ impl ApplicationHandler<AppEvent> for App {
                             let res = self
                                 .active_game_mut()
                                 .input(InputEvent::MouseDown { x: cx, y: cy });
-                            if res.request_save || self.active_game_mut().take_save_requested() {
-                                self.save_to_disk();
-                            }
+                            self.handle_game_input_result(res);
                             self.last_tick = Instant::now();
                             if let Some(w) = &self.window {
                                 w.request_redraw();
@@ -726,11 +847,35 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 ElementState::Released => {
                     let res = self.active_game_mut().input(InputEvent::MouseUp);
-                    if res.request_save || self.active_game_mut().take_save_requested() {
-                        self.save_to_disk();
+                    self.handle_game_input_result(res);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
                     }
                 }
             },
+            WindowEvent::HoveredFile(_) => {
+                if self.visible && self.active_game == GameId::Puzzle {
+                    self.puzzle.set_drop_hover(true);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.puzzle.set_drop_hover(false);
+                if self.visible
+                    && self.active_game == GameId::Puzzle
+                    && let Some(w) = &self.window
+                {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.puzzle.set_drop_hover(false);
+                if self.visible {
+                    self.launch_image_worker("--import-image", path.to_string_lossy().into_owned());
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => match event.state {
                 ElementState::Pressed => {
                     if self.modifiers.control_key()
@@ -758,6 +903,10 @@ impl ApplicationHandler<AppEvent> for App {
                             self.switch_game(GameId::Merge);
                             return;
                         }
+                        Key::Character(c) if c == "4" && !event.repeat => {
+                            self.switch_game(GameId::Chess);
+                            return;
+                        }
                         #[cfg(debug_assertions)]
                         Key::Named(NamedKey::F3) if !event.repeat => {
                             self.show_debug = !self.show_debug;
@@ -772,9 +921,7 @@ impl ApplicationHandler<AppEvent> for App {
                         key: event.logical_key,
                         repeat: event.repeat,
                     });
-                    if res.request_save || self.active_game_mut().take_save_requested() {
-                        self.save_to_disk();
-                    }
+                    self.handle_game_input_result(res);
                     self.last_tick = Instant::now();
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -911,6 +1058,33 @@ pub fn dump_all_states(dir: &Path) -> std::io::Result<()> {
             &dir.join(format!("puzzle_solved_{tag}.bmp")),
         )?;
 
+        let mut p_custom = PuzzleGame::new();
+        p_custom.debug_preset_custom();
+        render_one_dump(
+            &p_custom,
+            true,
+            false,
+            100,
+            None,
+            scale,
+            &mut text,
+            &dir.join(format!("puzzle_custom_{tag}.bmp")),
+        )?;
+
+        let mut p_drop = PuzzleGame::new();
+        p_drop.debug_preset(false, false, 4);
+        p_drop.debug_set_drop_hover(true);
+        render_one_dump(
+            &p_drop,
+            true,
+            false,
+            100,
+            None,
+            scale,
+            &mut text,
+            &dir.join(format!("puzzle_drop_{tag}.bmp")),
+        )?;
+
         // 3. Merge states
         let mut m_play = MergeGame::new();
         m_play.debug_preset(false, false);
@@ -949,6 +1123,46 @@ pub fn dump_all_states(dir: &Path) -> std::io::Result<()> {
             scale,
             &mut text,
             &dir.join(format!("merge_gameover_{tag}.bmp")),
+        )?;
+
+        // 4. Chess states
+        let mut c_ai = ChessGame::new();
+        c_ai.debug_preset_ai();
+        render_one_dump(
+            &c_ai,
+            true,
+            false,
+            100,
+            None,
+            scale,
+            &mut text,
+            &dir.join(format!("chess_ai_{tag}.bmp")),
+        )?;
+
+        let mut c_promo = ChessGame::new();
+        c_promo.debug_preset_promo();
+        render_one_dump(
+            &c_promo,
+            true,
+            false,
+            100,
+            None,
+            scale,
+            &mut text,
+            &dir.join(format!("chess_promo_{tag}.bmp")),
+        )?;
+
+        let mut c_mate = ChessGame::new();
+        c_mate.debug_preset_mate(1);
+        render_one_dump(
+            &c_mate,
+            true,
+            false,
+            100,
+            None,
+            scale,
+            &mut text,
+            &dir.join(format!("chess_mate_{tag}.bmp")),
         )?;
     }
     Ok(())
@@ -1022,8 +1236,16 @@ mod tests {
         let m_board = *m.board();
         let m_score = m.score();
 
+        let mut c = ChessGame::new();
+        c.load_mate_puzzle(3);
+        let c_bytes = {
+            let mut cw = Writer::new();
+            c.save(&mut cw);
+            cw.into_bytes()
+        };
+
         let mut w = Writer::new();
-        w.write_u8(GameId::Merge as u8);
+        w.write_u8(GameId::Chess as u8);
         w.write_bool(false);
         w.write_bool(true);
         w.write_i32(120);
@@ -1033,13 +1255,14 @@ mod tests {
         m.save(&mut w);
         w.write_u8(50);
         w.write_bool(true);
+        c.save(&mut w);
         save::save_atomic(&save_path, &w.into_bytes()).unwrap();
 
         // Read back into fresh game instances via Reader
         let (ver, payload) = save::load_file(&save_path).unwrap();
         assert_eq!(ver, save::SAVE_VERSION);
         let mut rd = Reader::new(&payload);
-        assert_eq!(GameId::from_u8(rd.read_u8().unwrap()), Some(GameId::Merge));
+        assert_eq!(GameId::from_u8(rd.read_u8().unwrap()), Some(GameId::Chess));
         assert!(!rd.read_bool().unwrap());
         assert!(rd.read_bool().unwrap());
         assert_eq!(rd.read_i32().unwrap(), 120);
@@ -1063,6 +1286,12 @@ mod tests {
         assert_eq!(m2.score(), m_score);
         assert_eq!(rd.read_u8().unwrap(), 50);
         assert!(rd.read_bool().unwrap());
+
+        let mut c2 = ChessGame::new();
+        c2.load(&mut rd).unwrap();
+        let mut cw2 = Writer::new();
+        c2.save(&mut cw2);
+        assert_eq!(cw2.into_bytes(), c_bytes);
         assert_eq!(rd.remaining(), 0);
 
         // Corrupt file on disk -> load_file fails safely

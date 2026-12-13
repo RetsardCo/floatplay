@@ -12,10 +12,10 @@ const RED_X: f32 = 16.0;
 const YELLOW_X: f32 = 36.0;
 const GREEN_X: f32 = 56.0;
 
-const TAB_PILL_X: f32 = 70.0;
+const TAB_PILL_X: f32 = 68.0;
 const TAB_PILL_Y: f32 = 6.0;
 const TAB_PILL_H: f32 = 20.0;
-const TAB_WIDTHS: [f32; 3] = [34.0, 46.0, 40.0];
+const TAB_WIDTHS: [f32; 4] = [32.0, 44.0, 38.0, 42.0];
 const TAB_PAD: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +98,8 @@ pub fn render_chrome(
     draw_traffic_lights(canvas, pinned, paused, show_glyphs);
 
     // Segmented game tabs pill (with signature FloatPlay Mint indicator bar)
-    let total_tabs_w = TAB_WIDTHS.iter().sum::<f32>() + 4.0 + TAB_PAD * 2.0;
+    let gap_total = (TAB_WIDTHS.len().saturating_sub(1) as f32) * 2.0;
+    let total_tabs_w = TAB_WIDTHS.iter().sum::<f32>() + gap_total + TAB_PAD * 2.0;
     canvas.fill_rounded_rect(
         TAB_PILL_X,
         TAB_PILL_Y,
