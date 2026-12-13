@@ -2,15 +2,20 @@
 
 Ultra-lightweight, offline, borderless floating desktop mini-game bar for Windows built in pure Rust.
 
-## Features (v0.2.0)
+## Features (v0.2.1)
 
-- **Single portable `.exe` (~1.25 MB):** Zero runtime dependencies, no Electron, no WebView2.
+- **Single portable `.exe` (~1.25–1.27 MiB):** Zero runtime dependencies, no Electron, no WebView2.
 - **Borderless, draggable, always-on-top window:** Move anywhere on screen; snap smoothly or pin/unpin.
 - **Four built-in offline mini-games:**
   - **Cat Runner:** Endless pixel-cat obstacle runner with day/night progression.
   - **Sliding Puzzle:** 3×3 and 4×4 tile puzzles featuring 4 bundled nature scenes (Coast, Forest, Lake, Waterfall) plus custom image import (`+Img`, drag-and-drop, or tray menu, processed out-of-process with zero main-process DLL bloat).
   - **2048 Merge:** Smooth sliding tile puzzle with undo and best-score tracking.
-  - **Chess:** Pure-Rust engine with `vs AI` (`Easy`, `Med`, `Hard` + 39-line classical opening book for varied openings) and 30 forced Mate-in-1 / Mate-in-2 puzzles.
+  - **Chess:** Pure-Rust engine with `vs AI` (`Easy`, `Med`, `Hard` + 39-line classical opening book for varied openings) and **100 forced Mate puzzles** (`40` Mate-in-1, `35` Mate-in-2, `25` Mate-in-3; click `[M1]`/`[M2]`/`[M3]` or press `M` to jump tiers) with full move play-out, smart defender replies, Undo (`Z`), Retry (`R`), and Hint (`?` / `H`).
+- **Custom Chess Mate Puzzles (`%APPDATA%\FloatPlay\puzzles.txt`):** Optional plain-text file loaded automatically (up to 500 puzzles, `256 KB` cap), one puzzle per line:
+  ```text
+  # Title | FEN | mate_in (1..=3)  OR  FEN | mate_in
+  Back-Rank Strike | 6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1 | 1
+  ```
 - **Ultra-low background footprint:** Closing or hiding moves FloatPlay to the system tray with `0%` idle CPU and `~3 MB` hidden RAM, resuming right where you left off.
 - **Ghost Mode & Global Hotkeys:**
   - `Ctrl+Alt+G`: Show / hide FloatPlay.

@@ -680,6 +680,147 @@ pub fn choose_best_move(
     Some(best_mv)
 }
 
+const MATE_TT_SALT: u64 = 0x5A3C_9D1E_7B2F_4081;
+
+/// Budget tracker for bounded Mate-in-N solving (prevents UI lag on complex custom boards).
+pub struct MateBudget<'a> {
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+    nodes: u64,
+    max_nodes: u64,
+    pub aborted: bool,
+}
+
+impl<'a> MateBudget<'a> {
+    pub fn interactive(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + Duration::from_millis(2500),
+            nodes: 0,
+            max_nodes: 4_000_000,
+            aborted: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_budget(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + Duration::from_millis(10_000),
+            nodes: 0,
+            max_nodes: 10_000_000,
+            aborted: false,
+        }
+    }
+
+    #[inline]
+    fn check_stop(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        self.nodes += 1;
+        if (self.nodes & 1023) == 0
+            && (self.cancel.load(Ordering::Relaxed)
+                || self.nodes >= self.max_nodes
+                || Instant::now() >= self.deadline)
+        {
+            self.aborted = true;
+            return true;
+        }
+        false
+    }
+}
+
+fn chebyshev_dist(a: u8, b: u8) -> u8 {
+    let df = (a % 8).abs_diff(b % 8);
+    let dr = (a / 8).abs_diff(b / 8);
+    df.max(dr)
+}
+
+fn sort_by_scores(list: &mut MoveList, scores: &mut [i32; 256]) {
+    let n = list.len;
+    for i in 0..n {
+        let mut best_i = i;
+        let mut best_s = scores[i];
+        for (j, &s) in scores.iter().enumerate().take(n).skip(i + 1) {
+            if s > best_s {
+                best_s = s;
+                best_i = j;
+            }
+        }
+        if best_i != i {
+            list.items.swap(i, best_i);
+            scores.swap(i, best_i);
+        }
+    }
+}
+
+fn order_attacker_moves(board: &mut Board, moves: &mut MoveList) {
+    let n = moves.len;
+    if n <= 1 {
+        return;
+    }
+    let enemy_king = board.king_sq(board.side.flip());
+    let mut scores = [0i32; 256];
+    for (i, slot) in scores.iter_mut().enumerate().take(n) {
+        let mv = moves.items[i];
+        let u = board.make_move(mv);
+        let gives_check = board.in_check(board.side);
+        board.unmake_move(mv, u);
+
+        let mut sc = 0i32;
+        let cap_or_promo = mv.is_capture() || mv.promotion().is_some();
+        if gives_check && cap_or_promo {
+            sc += 400;
+        } else if gives_check {
+            sc += 300;
+        } else if cap_or_promo {
+            sc += 150;
+        }
+        if let Some(ek) = enemy_king
+            && chebyshev_dist(mv.to_sq(), ek) <= 2
+        {
+            sc += 50;
+        }
+        *slot = sc;
+    }
+    sort_by_scores(moves, &mut scores);
+}
+
+fn order_defender_moves(board: &mut Board, moves: &mut MoveList) {
+    let n = moves.len;
+    if n <= 1 {
+        return;
+    }
+    let us = board.side;
+    let own_king = board.king_sq(us);
+    let mut scores = [0i32; 256];
+    for (i, slot) in scores.iter_mut().enumerate().take(n) {
+        let mv = moves.items[i];
+        let mut sc = 0i32;
+        if mv.is_capture() {
+            let victim = if mv.is_ep() {
+                0
+            } else {
+                board
+                    .piece_at(usize::from(mv.to_sq()))
+                    .map_or(0, |p| p.kind.idx() as i32)
+            };
+            sc += 120 + victim * 35;
+        }
+        if own_king == Some(mv.src_sq()) {
+            sc += 180;
+        }
+        let u = board.make_move(mv);
+        if board.in_check(board.side) {
+            sc += 240;
+        }
+        board.unmake_move(mv, u);
+        *slot = sc;
+    }
+    sort_by_scores(moves, &mut scores);
+}
+
 pub fn find_mate_in_1(board: &mut Board) -> Option<Move> {
     let moves = board.legal_moves();
     for &mv in moves.as_slice() {
@@ -693,33 +834,171 @@ pub fn find_mate_in_1(board: &mut Board) -> Option<Move> {
     None
 }
 
-pub fn is_forced_mate_in_2_move(board: &mut Board, mv: Move) -> bool {
-    let undo = board.make_move(mv);
-    let replies = board.legal_moves();
-    let forced = if replies.len == 0 {
-        false
-    } else {
-        replies.as_slice().iter().all(|&rep| {
-            let u2 = board.make_move(rep);
-            let has_m1 = find_mate_in_1(board).is_some();
-            board.unmake_move(rep, u2);
-            has_m1
-        })
-    };
-    board.unmake_move(mv, undo);
-    forced
+fn can_force_mate_in(
+    board: &mut Board,
+    moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> bool {
+    if budget.check_stop() || moves_left == 0 {
+        return false;
+    }
+    if moves_left == 1 {
+        return find_mate_in_1(board).is_some();
+    }
+
+    let tt_key = board.hash ^ MATE_TT_SALT;
+    if let Some(entry) = tt.probe(tt_key) {
+        if entry.bound == BOUND_LOWER && entry.depth <= moves_left {
+            return true;
+        }
+        if entry.bound == BOUND_UPPER && entry.depth >= moves_left {
+            return false;
+        }
+    }
+
+    let mut legal = board.legal_moves();
+    if legal.len == 0 {
+        return false;
+    }
+    order_attacker_moves(board, &mut legal);
+
+    for i in 0..legal.len {
+        let mv = legal.items[i];
+        let u = board.make_move(mv);
+        if board.is_checkmate() {
+            board.unmake_move(mv, u);
+            tt.store(tt_key, mv.0, MATE_SCORE as i16, 1, BOUND_LOWER);
+            return true;
+        }
+        let forced = all_replies_mated_in(board, moves_left - 1, budget, tt);
+        board.unmake_move(mv, u);
+        if budget.aborted {
+            return false;
+        }
+        if forced {
+            tt.store(tt_key, mv.0, MATE_SCORE as i16, moves_left, BOUND_LOWER);
+            return true;
+        }
+    }
+
+    tt.store(tt_key, 0, 0, moves_left, BOUND_UPPER);
+    false
 }
 
-pub fn find_mate_in_2(board: &mut Board) -> Option<Move> {
-    let moves = board.legal_moves();
-    moves
-        .as_slice()
-        .iter()
-        .find(|&&mv| is_forced_mate_in_2_move(board, mv))
-        .copied()
+fn all_replies_mated_in(
+    board: &mut Board,
+    attacker_moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> bool {
+    if budget.check_stop() {
+        return false;
+    }
+    let mut replies = board.legal_moves();
+    if replies.len == 0 {
+        return board.in_check(board.side);
+    }
+    order_defender_moves(board, &mut replies);
+
+    for i in 0..replies.len {
+        let rep = replies.items[i];
+        let u = board.make_move(rep);
+        let mated = can_force_mate_in(board, attacker_moves_left, budget, tt);
+        board.unmake_move(rep, u);
+        if budget.aborted || !mated {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_forced_mate_move(
+    board: &mut Board,
+    mv: Move,
+    moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> bool {
+    let undo = board.make_move(mv);
+    if board.is_checkmate() {
+        board.unmake_move(mv, undo);
+        return true;
+    }
+    if moves_left <= 1 {
+        board.unmake_move(mv, undo);
+        return false;
+    }
+    let forced = all_replies_mated_in(board, moves_left - 1, budget, tt);
+    board.unmake_move(mv, undo);
+    forced && !budget.aborted
+}
+
+pub fn find_forced_mate(
+    board: &mut Board,
+    moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> Option<Move> {
+    if moves_left == 0 {
+        return None;
+    }
+    if moves_left == 1 {
+        return find_mate_in_1(board);
+    }
+    let mut legal = board.legal_moves();
+    order_attacker_moves(board, &mut legal);
+    for i in 0..legal.len {
+        let mv = legal.items[i];
+        if is_forced_mate_move(board, mv, moves_left, budget, tt) {
+            return Some(mv);
+        }
+        if budget.aborted {
+            return None;
+        }
+    }
+    None
+}
+
+/// Picks the stubbornest legal opponent reply after a forced mate move (`attacker_moves_left` >= 1).
+#[cfg(test)]
+pub fn best_delaying_reply(
+    board: &mut Board,
+    attacker_moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> Option<Move> {
+    if attacker_moves_left <= 1 {
+        return best_delaying_reply_for_mate_in_1(board);
+    }
+    let replies = board.legal_moves();
+    let mut best_rep = None;
+    let mut best_rank = i32::MIN;
+    for &rep in replies.as_slice() {
+        let u = board.make_move(rep);
+        let checks = board.in_check(board.side);
+        let resists_shorter = !can_force_mate_in(board, attacker_moves_left - 1, budget, tt);
+        let survives_target = !budget.aborted
+            && (resists_shorter || can_force_mate_in(board, attacker_moves_left, budget, tt));
+        board.unmake_move(rep, u);
+        if budget.aborted {
+            break;
+        }
+        if survives_target {
+            let rank = (if resists_shorter { 500 } else { 0 })
+                + (if checks { 100 } else { 0 })
+                + (if rep.is_capture() { 20 } else { 0 });
+            if rank > best_rank {
+                best_rank = rank;
+                best_rep = Some(rep);
+            }
+        }
+    }
+    best_rep.or_else(|| replies.as_slice().first().copied())
 }
 
 /// Picks the stubbornest legal opponent reply that still leaves a Mate-in-1.
+#[cfg(test)]
 pub fn best_delaying_reply_for_mate_in_1(board: &mut Board) -> Option<Move> {
     let replies = board.legal_moves();
     let mut best_rep = None;
@@ -749,9 +1028,194 @@ pub fn best_delaying_reply_for_mate_in_1(board: &mut Board) -> Option<Move> {
     best_rep.or_else(|| replies.as_slice().first().copied())
 }
 
+/// Scores a candidate defender reply that already escaped forced mate (higher = better for defender).
+/// Called right after `board.make_move(rep)`, so `board.side` is the attacker.
+fn defender_escape_score(
+    board: &mut Board,
+    rep: Move,
+    checks_attacker: bool,
+    tt: &mut TranspositionTable,
+    cancel: &AtomicBool,
+) -> i32 {
+    if board.is_checkmate() {
+        return 100_000;
+    }
+    if board.legal_moves().len == 0 || board.is_insufficient_material() {
+        return 0;
+    }
+    let stand_pat = evaluate(board);
+    let mut searcher = Searcher {
+        tt,
+        cancel,
+        deadline: Instant::now() + Duration::from_millis(4),
+        nodes: 0,
+        stopped: false,
+        killers: [[Move(0); 2]; MAX_PLY],
+        history: Vec::new(),
+    };
+    let q = searcher.qsearch(board, -INF, INF, 0);
+    let att_eval = if searcher.stopped { stand_pat } else { q };
+    -att_eval + (if checks_attacker { 45 } else { 0 }) + (if rep.is_capture() { 15 } else { 0 })
+}
+
+/// Picks the best defender reply after any legal human move in Mate mode:
+/// escapes/punishes off-line moves first, otherwise delays as stubbornly as possible.
+pub fn best_puzzle_reply(
+    board: &mut Board,
+    attacker_moves_left: u8,
+    budget: &mut MateBudget<'_>,
+    tt: &mut TranspositionTable,
+) -> Option<Move> {
+    let mut replies = board.legal_moves();
+    if replies.len == 0 {
+        return None;
+    }
+    order_defender_moves(board, &mut replies);
+
+    let mut best_escape: Option<(Move, i32)> = None;
+    let mut best_delay: Option<(Move, i32)> = None;
+    let mut checked_escapes = 0usize;
+
+    for i in 0..replies.len {
+        let rep = replies.items[i];
+        let u = board.make_move(rep);
+        if board.is_checkmate() {
+            board.unmake_move(rep, u);
+            return Some(rep);
+        }
+        let checks_attacker = board.in_check(board.side);
+
+        if attacker_moves_left <= 1 {
+            let next_moves = board.legal_moves();
+            let mut m1_count = 0i32;
+            for &nm in next_moves.as_slice() {
+                let u2 = board.make_move(nm);
+                if board.is_checkmate() {
+                    m1_count += 1;
+                }
+                board.unmake_move(nm, u2);
+            }
+            if m1_count == 0 {
+                let sc = defender_escape_score(board, rep, checks_attacker, tt, budget.cancel);
+                if best_escape.is_none_or(|(_, best_sc)| sc > best_sc) {
+                    best_escape = Some((rep, sc));
+                }
+                checked_escapes += 1;
+            } else if best_escape.is_none() {
+                let rank = (if checks_attacker { 100 } else { 0 })
+                    + (if rep.is_capture() { 20 } else { 0 })
+                    - m1_count * 5;
+                if best_delay.is_none_or(|(_, best_r)| rank > best_r) {
+                    best_delay = Some((rep, rank));
+                }
+            }
+        } else {
+            let mated = if board.legal_moves().len == 0 || board.is_insufficient_material() {
+                false
+            } else {
+                can_force_mate_in(board, attacker_moves_left, budget, tt)
+            };
+            if budget.aborted {
+                board.unmake_move(rep, u);
+                break;
+            }
+            if !mated {
+                let sc = defender_escape_score(board, rep, checks_attacker, tt, budget.cancel);
+                if best_escape.is_none_or(|(_, best_sc)| sc > best_sc) {
+                    best_escape = Some((rep, sc));
+                }
+                checked_escapes += 1;
+            } else if best_escape.is_none() {
+                let resists_shorter =
+                    !can_force_mate_in(board, attacker_moves_left - 1, budget, tt);
+                if budget.aborted {
+                    board.unmake_move(rep, u);
+                    break;
+                }
+                let rank = (if resists_shorter { 500 } else { 0 })
+                    + (if checks_attacker { 100 } else { 0 })
+                    + (if rep.is_capture() { 20 } else { 0 });
+                if best_delay.is_none_or(|(_, best_r)| rank > best_r) {
+                    best_delay = Some((rep, rank));
+                }
+            }
+        }
+
+        board.unmake_move(rep, u);
+        if attacker_moves_left >= 2
+            && best_escape.is_some()
+            && (checked_escapes >= 12 || budget.nodes >= budget.max_nodes / 3)
+        {
+            break;
+        }
+    }
+
+    best_escape
+        .map(|(m, _)| m)
+        .or_else(|| best_delay.map(|(m, _)| m))
+        .or_else(|| replies.as_slice().first().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mate_solver_finds_m2_m3_and_delaying_reply() {
+        let cancel = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new();
+
+        // Forced M2 (Rook Roller)
+        let mut b2 = Board::from_fen("7k/8/5K2/8/8/8/R7/1R6 w - - 0 1").unwrap();
+        let mut bud2 = MateBudget::test_budget(&cancel);
+        let mv2 = find_forced_mate(&mut b2, 2, &mut bud2, &mut tt).unwrap();
+        assert!(is_forced_mate_move(&mut b2, mv2, 2, &mut bud2, &mut tt));
+
+        // Forced M3 (Philidor Smother) -> must NOT have M2, must find 1. Nf5->h6+
+        let mut b3 = Board::from_fen("5rk1/6pp/8/5N2/8/1Q6/8/6K1 w - - 0 1").unwrap();
+        let mut bud3 = MateBudget::test_budget(&cancel);
+        assert!(find_forced_mate(&mut b3, 2, &mut bud3, &mut tt).is_none());
+        let mv3 = find_forced_mate(&mut b3, 3, &mut bud3, &mut tt).unwrap();
+        assert_eq!(mv3.uci(), "f5h6");
+        let _ = b3.make_move(mv3);
+        let rep = best_delaying_reply(&mut b3, 2, &mut bud3, &mut tt).unwrap();
+        assert_eq!(rep.uci(), "g8h8");
+    }
+
+    #[test]
+    fn puzzle_reply_escapes_bad_move_and_delays_good_move() {
+        let cancel = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new();
+
+        // #94 Black Rook & King (M3): wrong 1... Rc1+ lets White escape M2; winning Move 1 keeps forced M2.
+        let mut b_bad = Board::from_fen("8/8/8/8/2r5/4k3/8/6K1 b - - 0 1").unwrap();
+        let rc1 = b_bad
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .find(|m| m.uci() == "c4c1")
+            .copied()
+            .unwrap();
+        let _ = b_bad.make_move(rc1);
+        let mut bud_bad = MateBudget::test_budget(&cancel);
+        let rep_bad = best_puzzle_reply(&mut b_bad, 2, &mut bud_bad, &mut tt).unwrap();
+        let _ = b_bad.make_move(rep_bad);
+        assert!(find_forced_mate(&mut b_bad, 2, &mut bud_bad, &mut tt).is_none());
+
+        let mut b_good = Board::from_fen("8/8/8/8/2r5/4k3/8/6K1 b - - 0 1").unwrap();
+        let mut bud_good = MateBudget::test_budget(&cancel);
+        let win1 = find_forced_mate(&mut b_good, 3, &mut bud_good, &mut tt).unwrap();
+        let _ = b_good.make_move(win1);
+        let rep_good = best_puzzle_reply(&mut b_good, 2, &mut bud_good, &mut tt).unwrap();
+        let _ = b_good.make_move(rep_good);
+        assert!(find_forced_mate(&mut b_good, 2, &mut bud_good, &mut tt).is_some());
+
+        // Defender captures hanging attacker Queen to escape M1 rather than sliding aside.
+        let mut b_cap = Board::from_fen("6k1/5pQp/8/8/8/8/5PPP/6K1 b - - 0 1").unwrap();
+        let mut bud_cap = MateBudget::test_budget(&cancel);
+        let cap_rep = best_puzzle_reply(&mut b_cap, 1, &mut bud_cap, &mut tt).unwrap();
+        assert_eq!(cap_rep.uci(), "g8g7");
+    }
 
     #[test]
     fn ai_finds_mate_in_1_and_hanging_queen() {

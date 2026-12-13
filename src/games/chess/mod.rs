@@ -6,7 +6,7 @@ pub mod puzzles;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
@@ -16,15 +16,15 @@ use crate::games::GameId;
 use crate::games::{AnimationMode, Game, Header, InputEvent, InputResult};
 use crate::gfx::canvas::Canvas;
 use crate::gfx::text::{FontWeight, TextRenderer};
-use crate::platform::AppEvent;
+use crate::platform::{AppEvent, ChessMateResult};
 use crate::rng::Rng;
 use crate::save::{Reader, SaveError, Writer};
 use crate::ui::chrome::TITLEBAR_H;
 use crate::ui::theme;
 
-use self::ai::{Difficulty, TranspositionTable};
+use self::ai::{Difficulty, MateBudget, TranspositionTable};
 use self::board::{Board, Color, Move, PieceKind, START_FEN};
-use self::puzzles::MATE_PUZZLES;
+use self::puzzles::{CustomPuzzle, MATE_PUZZLES, load_custom_puzzles_from_path, puzzle_key};
 
 pub const CHESS_W: u32 = 376;
 pub const CHESS_H: u32 = 436;
@@ -42,7 +42,7 @@ const CTRL_H: f32 = 26.0;
 const LIGHT_SQ: u32 = 0x00CB_D5E6;
 const DARK_SQ: u32 = 0x004E_627A;
 const GLIDE_SECS: f32 = 0.12;
-const TOAST_SECS: f32 = 1.6;
+const TOAST_SECS: f32 = 1.8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -58,6 +58,14 @@ impl ChessMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MateFailReason {
+    OutOfMoves(u8),
+    Stalemate,
+    Checkmated,
+    Draw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GameOutcome {
     Checkmate(Color), // winner
     Stalemate,
@@ -65,6 +73,7 @@ enum GameOutcome {
     InsufficientMaterial,
     ThreefoldRepetition,
     MateSolved,
+    MateFailed(MateFailReason),
 }
 
 impl GameOutcome {
@@ -82,6 +91,10 @@ impl GameOutcome {
             Self::InsufficientMaterial => "Draw · Insufficient Material",
             Self::ThreefoldRepetition => "Draw · Repetition",
             Self::MateSolved => "Puzzle Solved!",
+            Self::MateFailed(MateFailReason::OutOfMoves(_)) => "Not Mate",
+            Self::MateFailed(MateFailReason::Stalemate) => "Stalemate",
+            Self::MateFailed(MateFailReason::Checkmated) => "Checkmated",
+            Self::MateFailed(MateFailReason::Draw) => "Draw",
         }
     }
 
@@ -116,6 +129,7 @@ enum ChessHover {
     FlipSide,
     PrevPuzzle,
     NextPuzzle,
+    MateTier,
     Hint,
     Undo,
     NewOrNext,
@@ -124,13 +138,30 @@ enum ChessHover {
     Promo(PieceKind),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PendingMateJob {
+    Reply { rem_after: u8 },
+    Hint { rem_moves: u8 },
+}
+
+#[derive(Clone, Copy)]
+struct PuzzleView<'a> {
+    title: &'a str,
+    fen: &'a str,
+    mate_in: u8,
+    is_custom: bool,
+    key: u64,
+}
+
 pub struct ChessGame {
     mode: ChessMode,
     difficulty: Difficulty,
     player_is_white: bool,
     puzzle_idx: usize,
     puzzle_side: Color,
-    puzzles_solved_mask: u64,
+    solved_keys: Vec<u64>,
+    custom_puzzles: Vec<CustomPuzzle>,
+    custom_stamp: Option<(u64, Option<SystemTime>)>,
     mate_step: u8,
 
     start_fen: String,
@@ -155,6 +186,8 @@ pub struct ChessGame {
     ai_cancel: Arc<AtomicBool>,
     ai_thinking: bool,
     pending_ai_spawn: bool,
+    pending_mate_job: Option<PendingMateJob>,
+    pending_mate_reply: Option<(Move, f32)>,
     generation: u64,
     rng: Rng,
     save_requested: bool,
@@ -168,7 +201,9 @@ impl ChessGame {
             player_is_white: true,
             puzzle_idx: 0,
             puzzle_side: Color::White,
-            puzzles_solved_mask: 0,
+            solved_keys: Vec::new(),
+            custom_puzzles: Vec::new(),
+            custom_stamp: None,
             mate_step: 0,
             start_fen: START_FEN.to_string(),
             board: Board::startpos(),
@@ -190,12 +225,121 @@ impl ChessGame {
             ai_cancel: Arc::new(AtomicBool::new(false)),
             ai_thinking: false,
             pending_ai_spawn: false,
+            pending_mate_job: None,
+            pending_mate_reply: None,
             generation: 1,
             rng: Rng::from_time(),
             save_requested: false,
         };
         g.hash_history.push(g.board.hash);
+        if !cfg!(test) {
+            g.refresh_custom_puzzles();
+        }
         g
+    }
+
+    fn total_puzzles(&self) -> usize {
+        MATE_PUZZLES.len() + self.custom_puzzles.len()
+    }
+
+    fn puzzle_at(&self, idx: usize) -> PuzzleView<'_> {
+        let clamped = idx.min(self.total_puzzles().saturating_sub(1));
+        if clamped < MATE_PUZZLES.len() {
+            let p = &MATE_PUZZLES[clamped];
+            PuzzleView {
+                title: p.title,
+                fen: p.fen,
+                mate_in: p.mate_in,
+                is_custom: false,
+                key: puzzle_key(p.fen, p.mate_in),
+            }
+        } else {
+            let cp = &self.custom_puzzles[clamped - MATE_PUZZLES.len()];
+            PuzzleView {
+                title: &cp.title,
+                fen: &cp.fen,
+                mate_in: cp.mate_in,
+                is_custom: true,
+                key: puzzle_key(&cp.fen, cp.mate_in),
+            }
+        }
+    }
+
+    fn is_solved(&self, key: u64) -> bool {
+        self.solved_keys.binary_search(&key).is_ok()
+    }
+
+    fn mark_solved(&mut self, key: u64) {
+        if let Err(pos) = self.solved_keys.binary_search(&key) {
+            self.solved_keys.insert(pos, key);
+        }
+    }
+
+    fn solved_count(&self) -> usize {
+        let mut count = 0usize;
+        for i in 0..self.total_puzzles() {
+            if self.is_solved(self.puzzle_at(i).key) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn refresh_custom_puzzles(&mut self) {
+        let Some(path) = crate::save::custom_puzzles_path() else {
+            return;
+        };
+        let stamp = match std::fs::metadata(&path) {
+            Ok(m) => Some((m.len(), m.modified().ok())),
+            Err(_) => None,
+        };
+        if stamp == self.custom_stamp {
+            return;
+        }
+        self.custom_stamp = stamp;
+        let report = load_custom_puzzles_from_path(&path);
+        self.custom_puzzles = report.puzzles;
+        if self.puzzle_idx >= self.total_puzzles() {
+            self.puzzle_idx = self.total_puzzles().saturating_sub(1);
+        }
+        if let Some(err) = report.error {
+            self.show_toast(&err);
+        } else if report.skipped > 0 {
+            self.show_toast(&format!(
+                "Skipped {} invalid puzzle line(s)",
+                report.skipped
+            ));
+        }
+    }
+
+    fn jump_next_tier(&mut self) {
+        let total = self.total_puzzles();
+        let has_custom = !self.custom_puzzles.is_empty();
+        let cur_tier = if self.puzzle_idx < 40 {
+            0usize
+        } else if self.puzzle_idx < 75 {
+            1
+        } else if self.puzzle_idx < MATE_PUZZLES.len() {
+            2
+        } else {
+            3
+        };
+        let tier_count = if has_custom { 4 } else { 3 };
+        let next_tier = (cur_tier + 1) % tier_count;
+        let range = match next_tier {
+            0 => 0..40,
+            1 => 40..75,
+            2 => 75..MATE_PUZZLES.len(),
+            _ => MATE_PUZZLES.len()..total,
+        };
+        let mut target = range.start;
+        for i in range.clone() {
+            if !self.is_solved(self.puzzle_at(i).key) {
+                target = i;
+                break;
+            }
+        }
+        self.load_mate_puzzle(target);
     }
 
     fn human_color(&self) -> Color {
@@ -215,11 +359,48 @@ impl ChessGame {
         self.human_color() == Color::Black
     }
 
+    fn is_mate_failed(&self) -> bool {
+        matches!(self.outcome, Some(GameOutcome::MateFailed(_)))
+    }
+
+    fn is_threefold(&self) -> bool {
+        let cur = self.board.hash;
+        self.hash_history.iter().filter(|&&h| h == cur).count() >= 3
+    }
+
+    fn mate_fail_toast(reason: MateFailReason) -> String {
+        match reason {
+            MateFailReason::OutOfMoves(n) => format!("Not mate in {n} · click Undo or Retry"),
+            MateFailReason::Stalemate => "Stalemate · click Undo or Retry".to_string(),
+            MateFailReason::Checkmated => "Checkmated · click Undo or Retry".to_string(),
+            MateFailReason::Draw => "Draw · click Undo or Retry".to_string(),
+        }
+    }
+
+    fn maybe_queue_mate_reply(&mut self) {
+        if self.mode == ChessMode::Mate
+            && self.outcome.is_none()
+            && !self.paused
+            && !self.ai_thinking
+            && self.pending_mate_reply.is_none()
+            && self.board.side != self.human_color()
+        {
+            let rem_after = self
+                .puzzle_at(self.puzzle_idx)
+                .mate_in
+                .saturating_sub(self.mate_step)
+                .max(1);
+            self.pending_mate_job = Some(PendingMateJob::Reply { rem_after });
+        }
+    }
+
     fn cancel_ai(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.ai_cancel.store(true, Ordering::Relaxed);
         self.ai_thinking = false;
         self.pending_ai_spawn = false;
+        self.pending_mate_job = None;
+        self.pending_mate_reply = None;
     }
 
     pub fn reset_ai_game(&mut self) {
@@ -246,14 +427,15 @@ impl ChessGame {
 
     pub fn load_mate_puzzle(&mut self, idx: usize) {
         self.cancel_ai();
-        let clamped = idx % MATE_PUZZLES.len();
-        let p = &MATE_PUZZLES[clamped];
-        let b = Board::from_fen(p.fen).unwrap_or_else(|_| Board::startpos());
+        let total = self.total_puzzles();
+        let clamped = idx % total;
+        let fen = self.puzzle_at(clamped).fen.to_string();
+        let b = Board::from_fen(&fen).unwrap_or_else(|_| Board::startpos());
         self.mode = ChessMode::Mate;
         self.puzzle_idx = clamped;
         self.puzzle_side = b.side;
         self.mate_step = 0;
-        self.start_fen = p.fen.to_string();
+        self.start_fen = fen;
         self.board = b;
         self.moves.clear();
         self.hash_history.clear();
@@ -273,12 +455,74 @@ impl ChessGame {
 
     pub fn maybe_spawn_ai(&mut self, proxy: &EventLoopProxy<AppEvent>) {
         if !self.active
-            || self.mode != ChessMode::Ai
             || self.ai_thinking
             || self.paused
             || self.outcome.is_some()
-            || self.board.side == self.human_color()
+            || self.pending_mate_reply.is_some()
         {
+            self.pending_ai_spawn = false;
+            self.pending_mate_job = None;
+            return;
+        }
+
+        if self.mode == ChessMode::Mate {
+            let Some(job) = self.pending_mate_job.take() else {
+                return;
+            };
+            self.ai_thinking = true;
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.ai_cancel = cancel.clone();
+            let mut tt = self
+                .tt
+                .take()
+                .unwrap_or_else(|| Box::new(TranspositionTable::new()));
+            let mut board_copy = self.board.clone();
+            let generation = self.generation;
+            let proxy_clone = proxy.clone();
+
+            let spawned = std::thread::Builder::new()
+                .name("floatplay-chess-mate".into())
+                .spawn(move || {
+                    let mut budget = MateBudget::interactive(&cancel);
+                    let result = match job {
+                        PendingMateJob::Reply { rem_after } => {
+                            let rep = ai::best_puzzle_reply(
+                                &mut board_copy,
+                                rem_after,
+                                &mut budget,
+                                &mut tt,
+                            );
+                            ChessMateResult::Reply {
+                                reply: rep.map(|m| m.0),
+                            }
+                        }
+                        PendingMateJob::Hint { rem_moves } => {
+                            let found = ai::find_forced_mate(
+                                &mut board_copy,
+                                rem_moves,
+                                &mut budget,
+                                &mut tt,
+                            );
+                            ChessMateResult::Hint {
+                                mv: found.map(|m| m.0),
+                                timed_out: budget.aborted,
+                            }
+                        }
+                    };
+                    let aborted = cancel.load(Ordering::Relaxed);
+                    let _ = proxy_clone.send_event(AppEvent::ChessMateResult {
+                        generation,
+                        result,
+                        tt: if aborted { None } else { Some(tt) },
+                    });
+                });
+            if spawned.is_err() {
+                self.ai_thinking = false;
+            }
+            return;
+        }
+
+        if !self.pending_ai_spawn || self.board.side == self.human_color() {
             self.pending_ai_spawn = false;
             return;
         }
@@ -317,6 +561,58 @@ impl ChessGame {
             });
         if spawned.is_err() {
             self.ai_thinking = false;
+        }
+    }
+
+    pub fn apply_mate_result(
+        &mut self,
+        generation: u64,
+        result: ChessMateResult,
+        tt: Option<Box<TranspositionTable>>,
+    ) {
+        if let Some(table) = tt
+            && self.active
+        {
+            self.tt = Some(table);
+        }
+        if generation != self.generation
+            || !self.ai_thinking
+            || self.mode != ChessMode::Mate
+            || self.outcome.is_some()
+        {
+            return;
+        }
+        self.ai_thinking = false;
+        match result {
+            ChessMateResult::Reply { reply } => {
+                if self.board.side != self.human_color() {
+                    let legal = self.board.legal_moves();
+                    let rep = reply
+                        .map(Move)
+                        .filter(|m| legal.as_slice().contains(m))
+                        .or_else(|| legal.as_slice().first().copied());
+                    if let Some(m) = rep {
+                        self.pending_mate_reply = Some((m, 0.05));
+                    }
+                }
+            }
+            ChessMateResult::Hint { mv, timed_out } => {
+                if let Some(raw) = mv {
+                    let m = Move(raw);
+                    if self.board.legal_moves().as_slice().contains(&m) {
+                        self.hint = Some((m.src_sq(), m.to_sq()));
+                        self.select_square(m.src_sq());
+                        return;
+                    }
+                }
+                if timed_out {
+                    self.show_toast("Hint timed out");
+                } else if self.mate_step > 0 {
+                    self.show_toast("Off mate line · Undo or Retry");
+                } else {
+                    self.show_toast("No forced mate found");
+                }
+            }
         }
     }
 
@@ -472,44 +768,92 @@ impl ChessGame {
         }
     }
 
+    fn apply_defender_reply(&mut self, rep: Move) {
+        if self.mode != ChessMode::Mate
+            || self.outcome.is_some()
+            || self.board.side == self.human_color()
+        {
+            return;
+        }
+        if !self.board.legal_moves().as_slice().contains(&rep) {
+            return;
+        }
+        self.commit_move_raw(rep, true);
+        let mate_in = self.puzzle_at(self.puzzle_idx).mate_in;
+        if self.board.is_checkmate() {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::Checkmated));
+            self.show_toast("Checkmated · try again");
+        } else if self.board.legal_moves().len == 0 {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::Stalemate));
+            self.show_toast(&format!("Stalemate · not mate in {mate_in}"));
+        } else if self.board.is_insufficient_material()
+            || self.board.halfmove >= 100
+            || self.is_threefold()
+        {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::Draw));
+            self.show_toast(&format!("Draw · not mate in {mate_in}"));
+        }
+        self.save_requested = true;
+    }
+
     fn handle_mate_move(&mut self, mv: Move, animate: bool) {
-        let puzzle = &MATE_PUZZLES[self.puzzle_idx];
-        if puzzle.mate_in == 1 || self.mate_step >= 1 {
-            let undo = self.board.make_move(mv);
-            let is_mate = self.board.is_checkmate();
-            self.board.unmake_move(mv, undo);
-            if is_mate {
-                self.commit_move_raw(mv, animate);
-                self.outcome = Some(GameOutcome::MateSolved);
-                self.puzzles_solved_mask |= 1u64 << (self.puzzle_idx.min(62));
-                self.save_requested = true;
-            } else {
-                self.selected = None;
-                self.legal_from_sel.clear();
-                self.show_toast("Not checkmate · try again");
+        let p_view = self.puzzle_at(self.puzzle_idx);
+        let mate_in = p_view.mate_in;
+        let key = p_view.key;
+
+        self.commit_move_raw(mv, animate);
+        self.mate_step = self.mate_step.saturating_add(1);
+        self.save_requested = true;
+
+        if self.board.is_checkmate() {
+            self.outcome = Some(GameOutcome::MateSolved);
+            self.mark_solved(key);
+            return;
+        }
+        if self.board.legal_moves().len == 0 {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::Stalemate));
+            self.show_toast(&format!("Stalemate · not mate in {mate_in}"));
+            return;
+        }
+        if self.board.is_insufficient_material()
+            || self.board.halfmove >= 100
+            || self.is_threefold()
+        {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::Draw));
+            self.show_toast(&format!("Draw · not mate in {mate_in}"));
+            return;
+        }
+        if self.mate_step >= mate_in {
+            self.outcome = Some(GameOutcome::MateFailed(MateFailReason::OutOfMoves(mate_in)));
+            self.show_toast(&format!("Not mate in {mate_in} · try again"));
+            return;
+        }
+
+        let rem_after = mate_in - self.mate_step;
+        if rem_after == 1 {
+            let cancel = AtomicBool::new(false);
+            let mut tt = self
+                .tt
+                .take()
+                .unwrap_or_else(|| Box::new(TranspositionTable::new()));
+            let mut budget = MateBudget::interactive(&cancel);
+            let rep = ai::best_puzzle_reply(&mut self.board, 1, &mut budget, &mut tt)
+                .or_else(|| self.board.legal_moves().as_slice().first().copied());
+            self.tt = Some(tt);
+            if let Some(m) = rep {
+                let delay = if animate { 0.04 } else { 0.06 };
+                self.pending_mate_reply = Some((m, delay));
             }
-        } else if ai::is_forced_mate_in_2_move(&mut self.board, mv) {
-            self.commit_move_raw(mv, animate);
-            self.mate_step = 1;
-            if let Some(reply) = ai::best_delaying_reply_for_mate_in_1(&mut self.board) {
-                self.commit_move_raw(reply, true);
-            } else if self.board.is_checkmate() {
-                self.outcome = Some(GameOutcome::MateSolved);
-                self.puzzles_solved_mask |= 1u64 << (self.puzzle_idx.min(62));
-            }
-            self.save_requested = true;
         } else {
-            self.selected = None;
-            self.legal_from_sel.clear();
-            self.show_toast("Not mate in 2 · try again");
+            self.pending_mate_job = Some(PendingMateJob::Reply { rem_after });
         }
     }
 
     pub fn undo(&mut self) -> bool {
-        if self.mode != ChessMode::Ai || self.moves.is_empty() {
+        if self.moves.is_empty() {
             return false;
         }
-        let plies_to_undo = if self.ai_thinking {
+        let plies_to_undo = if self.ai_thinking || self.pending_mate_reply.is_some() {
             self.cancel_ai();
             1
         } else if self.board.side == self.human_color() && self.moves.len() >= 2 {
@@ -524,7 +868,14 @@ impl ChessGame {
         let new_len = self.moves.len() - plies_to_undo;
         let keep_moves = self.moves[..new_len].to_vec();
         self.replay_from_start(&keep_moves);
-        self.pending_ai_spawn = self.outcome.is_none() && self.board.side != self.human_color();
+        self.toast = None;
+        if self.mode == ChessMode::Mate {
+            self.mate_step = (self.moves.len() / 2).min(usize::from(u8::MAX)) as u8;
+            self.outcome = None;
+            self.pending_ai_spawn = false;
+        } else {
+            self.pending_ai_spawn = self.outcome.is_none() && self.board.side != self.human_color();
+        }
         self.save_requested = true;
         true
     }
@@ -552,26 +903,122 @@ impl ChessGame {
         self.legal_from_sel.clear();
         self.hint = None;
         self.pending_promo = None;
+        self.pending_mate_reply = None;
         self.drag = None;
         self.glide = None;
         self.evaluate_outcome();
     }
 
     fn trigger_hint(&mut self) {
-        if self.outcome.is_some() || self.paused || self.board.side != self.human_color() {
+        if self.paused || self.ai_thinking || self.pending_mate_reply.is_some() {
             return;
         }
-        let mut b = self.board.clone();
-        let mv = match self.mode {
+        match self.mode {
             ChessMode::Mate => {
-                let p = &MATE_PUZZLES[self.puzzle_idx];
-                if p.mate_in == 1 || self.mate_step >= 1 {
-                    ai::find_mate_in_1(&mut b)
+                if matches!(self.outcome, Some(GameOutcome::MateSolved)) {
+                    return;
+                }
+                if self.is_mate_failed() {
+                    let plies = if self.board.side == self.human_color() && self.moves.len() >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    if self.moves.len() < plies {
+                        return;
+                    }
+                    let prev_len = self.moves.len() - plies;
+                    let mut b_prev =
+                        Board::from_fen(&self.start_fen).unwrap_or_else(|_| Board::startpos());
+                    for &m in &self.moves[..prev_len] {
+                        let _ = b_prev.make_move(m);
+                    }
+                    let prev_step = (prev_len / 2).min(usize::from(u8::MAX)) as u8;
+                    let rem_prev = self
+                        .puzzle_at(self.puzzle_idx)
+                        .mate_in
+                        .saturating_sub(prev_step)
+                        .max(1);
+                    if prev_step == 0 {
+                        self.undo();
+                    } else if rem_prev == 1 {
+                        if let Some(m) = ai::find_mate_in_1(&mut b_prev) {
+                            self.undo();
+                            self.hint = Some((m.src_sq(), m.to_sq()));
+                            self.select_square(m.src_sq());
+                        } else {
+                            self.show_toast("Off mate line · Undo or Retry");
+                        }
+                        return;
+                    } else {
+                        let cancel = AtomicBool::new(false);
+                        let mut tt = self
+                            .tt
+                            .take()
+                            .unwrap_or_else(|| Box::new(TranspositionTable::new()));
+                        let mut budget = MateBudget::interactive(&cancel);
+                        let found = ai::find_forced_mate(&mut b_prev, 2, &mut budget, &mut tt);
+                        self.tt = Some(tt);
+                        if let Some(m) = found {
+                            self.undo();
+                            self.hint = Some((m.src_sq(), m.to_sq()));
+                            self.select_square(m.src_sq());
+                        } else {
+                            self.show_toast("Off mate line · Undo or Retry");
+                        }
+                        return;
+                    }
+                }
+                if self.outcome.is_some() || self.board.side != self.human_color() {
+                    return;
+                }
+                let mut b = self.board.clone();
+                let rem = self
+                    .puzzle_at(self.puzzle_idx)
+                    .mate_in
+                    .saturating_sub(self.mate_step)
+                    .max(1);
+                let mv = if rem == 1 {
+                    let found = ai::find_mate_in_1(&mut b);
+                    if found.is_none() {
+                        if self.mate_step > 0 {
+                            self.show_toast("Off mate line · Undo or Retry");
+                        } else {
+                            self.show_toast("No forced mate found");
+                        }
+                    }
+                    found
+                } else if rem == 2 {
+                    let cancel = AtomicBool::new(false);
+                    let mut tt = self
+                        .tt
+                        .take()
+                        .unwrap_or_else(|| Box::new(TranspositionTable::new()));
+                    let mut budget = MateBudget::interactive(&cancel);
+                    let found = ai::find_forced_mate(&mut b, 2, &mut budget, &mut tt);
+                    self.tt = Some(tt);
+                    if found.is_none() {
+                        if self.mate_step > 0 {
+                            self.show_toast("Off mate line · Undo or Retry");
+                        } else {
+                            self.show_toast("No forced mate found");
+                        }
+                    }
+                    found
                 } else {
-                    ai::find_mate_in_2(&mut b)
+                    self.pending_mate_job = Some(PendingMateJob::Hint { rem_moves: rem });
+                    return;
+                };
+                if let Some(m) = mv {
+                    self.hint = Some((m.src_sq(), m.to_sq()));
+                    self.select_square(m.src_sq());
                 }
             }
             ChessMode::Ai => {
+                if self.outcome.is_some() || self.board.side != self.human_color() {
+                    return;
+                }
+                let mut b = self.board.clone();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let mut tt = self
                     .tt
@@ -586,12 +1033,11 @@ impl ChessGame {
                     None,
                 );
                 self.tt = Some(tt);
-                found
+                if let Some(m) = found {
+                    self.hint = Some((m.src_sq(), m.to_sq()));
+                    self.select_square(m.src_sq());
+                }
             }
-        };
-        if let Some(m) = mv {
-            self.hint = Some((m.src_sq(), m.to_sq()));
-            self.select_square(m.src_sq());
         }
     }
 
@@ -647,7 +1093,7 @@ impl ChessGame {
             return None;
         }
 
-        if self.outcome.is_some() {
+        if self.outcome.is_some() && !self.is_mate_failed() {
             let btn_y = BOARD_CY + 6.0;
             if (btn_y..=btn_y + 28.0).contains(&y) {
                 if (BOARD_CX - 108.0..=BOARD_CX - 6.0).contains(&x) {
@@ -698,10 +1144,13 @@ impl ChessGame {
                 if (202.0..=226.0).contains(&x) {
                     return Some(ChessHover::NextPuzzle);
                 }
+                if (232.0..=262.0).contains(&x) {
+                    return Some(ChessHover::MateTier);
+                }
                 if (268.0..=295.0).contains(&x) {
                     return Some(ChessHover::Hint);
                 }
-                if (301.0..=328.0).contains(&x) {
+                if (301.0..=328.0).contains(&x) && !self.moves.is_empty() {
                     return Some(ChessHover::Undo);
                 }
                 if (333.0..=360.0).contains(&x) {
@@ -880,13 +1329,40 @@ impl ChessGame {
     fn render_overlays(&self, canvas: &mut Canvas, text: &mut TextRenderer) {
         // Mate title caption cleanly tucked below the board (never covering any square)
         if self.mode == ChessMode::Mate {
-            let p = &MATE_PUZZLES[self.puzzle_idx];
+            let p = self.puzzle_at(self.puzzle_idx);
             let side_tag = if self.puzzle_side == Color::White {
                 "White"
             } else {
                 "Black"
             };
-            let caption = format!("{} · {} to mate in {}", p.title, side_tag, p.mate_in);
+            let (caption, cap_col) = if self.ai_thinking || self.pending_mate_reply.is_some() {
+                (format!("{} · Thinking...", p.title), theme::ACCENT)
+            } else if let Some(GameOutcome::MateFailed(reason)) = self.outcome {
+                let txt = match reason {
+                    MateFailReason::OutOfMoves(n) => format!("Not mate in {n} · Undo or Retry"),
+                    MateFailReason::Stalemate => "Stalemate · Undo or Retry".to_string(),
+                    MateFailReason::Checkmated => "Checkmated · Undo or Retry".to_string(),
+                    MateFailReason::Draw => "Draw · Undo or Retry".to_string(),
+                };
+                (txt, theme::BRAND_WARM)
+            } else if self.mate_step > 0 && self.outcome.is_none() {
+                let left = p.mate_in.saturating_sub(self.mate_step).max(1);
+                let unit = if left == 1 { "move left" } else { "moves left" };
+                (format!("{} · {} {}", p.title, left, unit), theme::TEXT)
+            } else if p.is_custom {
+                (
+                    format!(
+                        "{} (Custom) · {} to mate in {}",
+                        p.title, side_tag, p.mate_in
+                    ),
+                    theme::TEXT_DIM,
+                )
+            } else {
+                (
+                    format!("{} · {} to mate in {}", p.title, side_tag, p.mate_in),
+                    theme::TEXT_DIM,
+                )
+            };
             text.draw_centered(
                 canvas,
                 &caption,
@@ -894,7 +1370,7 @@ impl ChessGame {
                 BOARD_Y + BOARD_W + 11.5,
                 10.0,
                 FontWeight::SemiBold,
-                theme::TEXT_DIM,
+                cap_col,
                 255,
             );
         }
@@ -1003,7 +1479,9 @@ impl ChessGame {
                 );
                 pieces::draw_piece(canvas, bx + 4.0, py + 4.0, 1.8, color, *kind);
             }
-        } else if let Some(outcome) = self.outcome {
+        } else if let Some(outcome) = self.outcome
+            && !matches!(outcome, GameOutcome::MateFailed(_))
+        {
             let bw = 248.0;
             let bh = 96.0;
             let bx = BOARD_CX - bw * 0.5;
@@ -1037,7 +1515,7 @@ impl ChessGame {
                 255,
             );
             let sub = if self.mode == ChessMode::Mate {
-                MATE_PUZZLES[self.puzzle_idx].title.to_string()
+                self.puzzle_at(self.puzzle_idx).title.to_string()
             } else {
                 format!("{} plies played", self.moves.len())
             };
@@ -1117,7 +1595,7 @@ impl ChessGame {
             } else {
                 235
             };
-            let pw = (msg.len() as f32 * 6.2 + 24.0).clamp(130.0, 230.0);
+            let pw = (msg.len() as f32 * 6.2 + 24.0).clamp(130.0, 280.0);
             let px = BOARD_CX - pw * 0.5;
             let py = BOARD_Y + BOARD_W - 28.0;
             canvas.fill_rounded_rect_alpha(px, py, pw, 22.0, 11.0, theme::BG, alpha);
@@ -1283,6 +1761,7 @@ impl ChessGame {
                         glyph: "?",
                         hovered: self.hover == Some(ChessHover::Hint),
                         fg: theme::TEXT_DIM,
+                        border: theme::BORDER,
                         alpha: 255,
                     },
                 );
@@ -1296,6 +1775,7 @@ impl ChessGame {
                         glyph: "↺",
                         hovered: self.hover == Some(ChessHover::Undo) && can_undo,
                         fg: if can_undo { theme::TEXT } else { theme::MUTED },
+                        border: theme::BORDER,
                         alpha: if can_undo { 255 } else { 110 },
                     },
                 );
@@ -1308,12 +1788,16 @@ impl ChessGame {
                         glyph: "↻",
                         hovered: self.hover == Some(ChessHover::NewOrNext),
                         fg: theme::TEXT_DIM,
+                        border: theme::BORDER,
                         alpha: 255,
                     },
                 );
             }
             ChessMode::Mate => {
-                // Navigator [◀ #01/30 ▶]
+                let total = self.total_puzzles();
+                let p = self.puzzle_at(self.puzzle_idx);
+                let solved = self.is_solved(p.key);
+                // Navigator [◀ #01/100 ▶]
                 canvas.fill_rounded_rect(108.0, CTRL_Y, 118.0, CTRL_H, 6.0, theme::SURFACE);
                 canvas.stroke_rounded_rect_alpha(
                     108.0,
@@ -1355,18 +1839,18 @@ impl ChessGame {
                     theme::TEXT_DIM,
                     255,
                 );
-                let solved = (self.puzzles_solved_mask & (1u64 << self.puzzle_idx.min(62))) != 0;
                 let nav_lbl = if solved {
-                    format!("#{:02}/30 ✓", self.puzzle_idx + 1)
+                    format!("#{}/{} ✓", self.puzzle_idx + 1, total)
                 } else {
-                    format!("#{:02}/30", self.puzzle_idx + 1)
+                    format!("#{}/{}", self.puzzle_idx + 1, total)
                 };
+                let nav_sz = if total >= 100 { 9.0 } else { 10.0 };
                 text.draw_centered(
                     canvas,
                     &nav_lbl,
                     167.0,
                     CTRL_Y + CTRL_H * 0.5,
-                    10.0,
+                    nav_sz,
                     FontWeight::SemiBold,
                     if solved { theme::ACCENT } else { theme::TEXT },
                     255,
@@ -1382,8 +1866,9 @@ impl ChessGame {
                     255,
                 );
 
-                // Mate tag [M1] / [M2]
-                let mate_lbl = format!("M{}", MATE_PUZZLES[self.puzzle_idx].mate_in);
+                // Clickable Mate tier badge [M1] / [M2] / [M3] (jumps to next tier)
+                let mate_lbl = format!("M{}", p.mate_in);
+                let tier_hovered = self.hover == Some(ChessHover::MateTier);
                 canvas.fill_rounded_rect(
                     232.0,
                     CTRL_Y,
@@ -1391,7 +1876,13 @@ impl ChessGame {
                     CTRL_H,
                     6.0,
                     if solved {
-                        theme::ACCENT
+                        if tier_hovered {
+                            theme::ACCENT_HOVER
+                        } else {
+                            theme::ACCENT
+                        }
+                    } else if tier_hovered {
+                        theme::SURFACE_ELEVATED
                     } else {
                         theme::SURFACE
                     },
@@ -1423,6 +1914,8 @@ impl ChessGame {
                     255,
                 );
 
+                let failed = self.is_mate_failed();
+                let can_undo = !self.moves.is_empty();
                 draw_small_btn(
                     canvas,
                     text,
@@ -1432,6 +1925,7 @@ impl ChessGame {
                         glyph: "?",
                         hovered: self.hover == Some(ChessHover::Hint),
                         fg: theme::TEXT_DIM,
+                        border: theme::BORDER,
                         alpha: 255,
                     },
                 );
@@ -1441,10 +1935,21 @@ impl ChessGame {
                     BtnStyle {
                         x: 301.0,
                         w: 27.0,
-                        glyph: "↻",
-                        hovered: self.hover == Some(ChessHover::Undo),
-                        fg: theme::TEXT_DIM,
-                        alpha: 255,
+                        glyph: "↺",
+                        hovered: self.hover == Some(ChessHover::Undo) && can_undo,
+                        fg: if failed && can_undo {
+                            theme::BRAND_WARM
+                        } else if can_undo {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                        border: if failed && can_undo {
+                            theme::BRAND_WARM
+                        } else {
+                            theme::BORDER
+                        },
+                        alpha: if can_undo { 255 } else { 110 },
                     },
                 );
                 draw_small_btn(
@@ -1453,9 +1958,18 @@ impl ChessGame {
                     BtnStyle {
                         x: 333.0,
                         w: 27.0,
-                        glyph: "▶",
+                        glyph: "↻",
                         hovered: self.hover == Some(ChessHover::NewOrNext),
-                        fg: theme::ACCENT,
+                        fg: if failed {
+                            theme::BRAND_WARM
+                        } else {
+                            theme::TEXT_DIM
+                        },
+                        border: if failed {
+                            theme::BRAND_WARM
+                        } else {
+                            theme::BORDER
+                        },
                         alpha: 255,
                     },
                 );
@@ -1505,6 +2019,7 @@ struct BtnStyle {
     glyph: &'static str,
     hovered: bool,
     fg: u32,
+    border: u32,
     alpha: u8,
 }
 
@@ -1515,7 +2030,7 @@ fn draw_small_btn(canvas: &mut Canvas, text: &mut TextRenderer, s: BtnStyle) {
         theme::SURFACE
     };
     canvas.fill_rounded_rect(s.x, CTRL_Y, s.w, CTRL_H, 6.0, bg);
-    canvas.stroke_rounded_rect_alpha(s.x, CTRL_Y, s.w, CTRL_H, 6.0, 1.0, theme::BORDER, 180);
+    canvas.stroke_rounded_rect_alpha(s.x, CTRL_Y, s.w, CTRL_H, 6.0, 1.0, s.border, 180);
     text.draw_centered(
         canvas,
         s.glyph,
@@ -1552,6 +2067,17 @@ impl Game for ChessGame {
                 self.glide = None;
             }
         }
+        if self.glide.is_none()
+            && !self.paused
+            && let Some((_, rem)) = &mut self.pending_mate_reply
+        {
+            *rem -= clamped;
+            if *rem <= 0.0
+                && let Some((mv, _)) = self.pending_mate_reply.take()
+            {
+                self.apply_defender_reply(mv);
+            }
+        }
         if let Some((_, rem)) = &mut self.toast {
             *rem -= clamped;
             if *rem <= 0.0 {
@@ -1575,16 +2101,14 @@ impl Game for ChessGame {
         match event {
             InputEvent::KeyDown { key, repeat: false } => match &key {
                 Key::Character(c) if c.eq_ignore_ascii_case("p") => {
-                    self.paused = !self.paused;
-                    if !self.paused
-                        && self.board.side != self.human_color()
-                        && self.mode == ChessMode::Ai
-                    {
-                        self.pending_ai_spawn = true;
+                    if self.paused {
+                        self.resume();
+                    } else {
+                        self.pause();
                     }
                 }
                 _ if self.paused => {
-                    self.paused = false;
+                    self.resume();
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("z") => {
                     self.undo();
@@ -1615,13 +2139,21 @@ impl Game for ChessGame {
                         res.request_save = true;
                     }
                 }
+                Key::Character(c)
+                    if c.eq_ignore_ascii_case("m") && self.mode == ChessMode::Mate =>
+                {
+                    self.jump_next_tier();
+                    res.request_save = true;
+                }
                 Key::Named(NamedKey::ArrowLeft) if self.mode == ChessMode::Mate => {
-                    let next = (self.puzzle_idx + MATE_PUZZLES.len() - 1) % MATE_PUZZLES.len();
+                    let total = self.total_puzzles();
+                    let next = (self.puzzle_idx + total - 1) % total;
                     self.load_mate_puzzle(next);
                     res.request_save = true;
                 }
                 Key::Named(NamedKey::ArrowRight) if self.mode == ChessMode::Mate => {
-                    let next = (self.puzzle_idx + 1) % MATE_PUZZLES.len();
+                    let total = self.total_puzzles();
+                    let next = (self.puzzle_idx + 1) % total;
                     self.load_mate_puzzle(next);
                     res.request_save = true;
                 }
@@ -1638,12 +2170,15 @@ impl Game for ChessGame {
                 self.hover = self.hit_test(x, y);
                 res.pointer_cursor = self.hover.is_some_and(|h| match h {
                     ChessHover::Square(sq) => {
-                        self.selected
-                            .is_some_and(|_| self.legal_from_sel.iter().any(|m| m.to_sq() == sq))
-                            || self.board.piece_at(usize::from(sq)).is_some_and(|p| {
+                        self.outcome.is_none()
+                            && !self.ai_thinking
+                            && self.pending_mate_reply.is_none()
+                            && (self.selected.is_some_and(|_| {
+                                self.legal_from_sel.iter().any(|m| m.to_sq() == sq)
+                            }) || self.board.piece_at(usize::from(sq)).is_some_and(|p| {
                                 p.color == self.human_color()
                                     && self.board.side == self.human_color()
-                            })
+                            }))
                     }
                     _ => true,
                 });
@@ -1653,7 +2188,7 @@ impl Game for ChessGame {
             }
             InputEvent::MouseDown { x, y } => {
                 if self.paused && y > TITLEBAR_H && y < CTRL_Y {
-                    self.paused = false;
+                    self.resume();
                     return res;
                 }
                 let hit = self.hit_test(x, y);
@@ -1678,6 +2213,7 @@ impl Game for ChessGame {
                     }
                     Some(ChessHover::ModeMate) => {
                         if self.mode != ChessMode::Mate {
+                            self.refresh_custom_puzzles();
                             self.load_mate_puzzle(self.puzzle_idx);
                             res.request_save = true;
                         }
@@ -1692,32 +2228,31 @@ impl Game for ChessGame {
                         res.request_save = true;
                     }
                     Some(ChessHover::PrevPuzzle) => {
-                        let next = (self.puzzle_idx + MATE_PUZZLES.len() - 1) % MATE_PUZZLES.len();
+                        let total = self.total_puzzles();
+                        let next = (self.puzzle_idx + total - 1) % total;
                         self.load_mate_puzzle(next);
                         res.request_save = true;
                     }
                     Some(ChessHover::NextPuzzle) => {
-                        let next = (self.puzzle_idx + 1) % MATE_PUZZLES.len();
+                        let total = self.total_puzzles();
+                        let next = (self.puzzle_idx + 1) % total;
                         self.load_mate_puzzle(next);
+                        res.request_save = true;
+                    }
+                    Some(ChessHover::MateTier) => {
+                        self.jump_next_tier();
                         res.request_save = true;
                     }
                     Some(ChessHover::Hint) => self.trigger_hint(),
                     Some(ChessHover::Undo) => {
-                        match self.mode {
-                            ChessMode::Ai => {
-                                self.undo();
-                            }
-                            ChessMode::Mate => self.load_mate_puzzle(self.puzzle_idx),
+                        if self.undo() {
+                            res.request_save = true;
                         }
-                        res.request_save = true;
                     }
                     Some(ChessHover::NewOrNext) => {
                         match self.mode {
                             ChessMode::Ai => self.reset_ai_game(),
-                            ChessMode::Mate => {
-                                let next = (self.puzzle_idx + 1) % MATE_PUZZLES.len();
-                                self.load_mate_puzzle(next);
-                            }
+                            ChessMode::Mate => self.load_mate_puzzle(self.puzzle_idx),
                         }
                         res.request_save = true;
                     }
@@ -1735,16 +2270,26 @@ impl Game for ChessGame {
                     Some(ChessHover::BannerPrimary) => {
                         match self.mode {
                             ChessMode::Mate => {
-                                let next = (self.puzzle_idx + 1) % MATE_PUZZLES.len();
+                                let total = self.total_puzzles();
+                                let next = (self.puzzle_idx + 1) % total;
                                 self.load_mate_puzzle(next);
                             }
                             ChessMode::Ai => self.reset_ai_game(),
                         }
                         res.request_save = true;
                     }
+                    Some(ChessHover::Square(_))
+                        if matches!(self.outcome, Some(GameOutcome::MateFailed(_))) =>
+                    {
+                        if let Some(GameOutcome::MateFailed(reason)) = self.outcome {
+                            let msg = Self::mate_fail_toast(reason);
+                            self.show_toast(&msg);
+                        }
+                    }
                     Some(ChessHover::Square(sq))
                         if self.outcome.is_none()
                             && !self.ai_thinking
+                            && self.pending_mate_reply.is_none()
                             && self.board.side == self.human_color() =>
                     {
                         if let Some(sel) = self.selected
@@ -1779,6 +2324,7 @@ impl Game for ChessGame {
                     && d.active_drag
                     && self.outcome.is_none()
                     && !self.ai_thinking
+                    && self.pending_mate_reply.is_none()
                     && self.board.side == self.human_color()
                     && let Some(target_sq) = self.xy_to_sq(d.cur_x, d.cur_y)
                     && target_sq != d.from_sq
@@ -1794,7 +2340,7 @@ impl Game for ChessGame {
     }
 
     fn animation_mode(&self) -> AnimationMode {
-        if self.glide.is_some() {
+        if self.glide.is_some() || (self.pending_mate_reply.is_some() && !self.paused) {
             AnimationMode::Active
         } else if self.toast.is_some() {
             AnimationMode::Slow(Duration::from_millis(120))
@@ -1815,6 +2361,8 @@ impl Game for ChessGame {
             && self.board.side != self.human_color()
         {
             self.pending_ai_spawn = true;
+        } else {
+            self.maybe_queue_mate_reply();
         }
     }
 
@@ -1830,6 +2378,8 @@ impl Game for ChessGame {
             && self.board.side != self.human_color()
         {
             self.pending_ai_spawn = true;
+        } else {
+            self.maybe_queue_mate_reply();
         }
     }
 
@@ -1876,9 +2426,10 @@ impl Game for ChessGame {
                 }
             }
             ChessMode::Mate => {
-                let solved_cnt = (self.puzzles_solved_mask & ((1u64 << 30) - 1)).count_ones();
+                let total = self.total_puzzles();
+                let solved_cnt = self.solved_count();
                 Header {
-                    primary: format!("#{:02}/{}", self.puzzle_idx + 1, MATE_PUZZLES.len()),
+                    primary: format!("#{}/{}", self.puzzle_idx + 1, total),
                     secondary: format!("{solved_cnt} ✓"),
                 }
             }
@@ -1895,11 +2446,25 @@ impl Game for ChessGame {
         for &mv in self.moves.iter().take(usize::from(len)) {
             w.write_u16(mv.0);
         }
-        w.write_u8(self.puzzle_idx as u8);
-        w.write_u64(self.puzzles_solved_mask);
+        w.write_u16(self.puzzle_idx.min(u16::MAX as usize) as u16);
+        let key_cnt = self.solved_keys.len().min(2048);
+        w.write_u16(key_cnt as u16);
+        for &key in self.solved_keys.iter().take(key_cnt) {
+            w.write_u64(key);
+        }
     }
 
     fn load(&mut self, r: &mut Reader<'_>) -> Result<(), SaveError> {
+        self.load_versioned(r, crate::save::SAVE_VERSION)
+    }
+}
+
+impl ChessGame {
+    pub fn load_versioned(
+        &mut self,
+        r: &mut Reader<'_>,
+        save_version: u16,
+    ) -> Result<(), SaveError> {
         let mode = ChessMode::from_u8(r.read_u8()?);
         let diff = Difficulty::from_u8(r.read_u8()?);
         let player_is_white = r.read_bool()?;
@@ -1917,8 +2482,43 @@ impl Game for ChessGame {
         for _ in 0..move_count {
             loaded_moves.push(Move(r.read_u16()?));
         }
-        let puzzle_idx = (r.read_u8()? as usize).min(MATE_PUZZLES.len() - 1);
-        let solved_mask = r.read_u64()?;
+
+        let total = self.total_puzzles();
+        let (puzzle_idx, solved_keys) = if save_version <= 3 {
+            let raw_idx = r.read_u8()? as usize;
+            let mapped_idx = if raw_idx < 18 {
+                raw_idx
+            } else if raw_idx < 30 {
+                40 + (raw_idx - 18)
+            } else {
+                0
+            };
+            let mask = r.read_u64()?;
+            let mut keys = Vec::new();
+            for bit in 0..30usize {
+                if (mask & (1u64 << bit)) != 0 {
+                    let v4_idx = if bit < 18 { bit } else { 40 + (bit - 18) };
+                    let p = &MATE_PUZZLES[v4_idx];
+                    keys.push(puzzle_key(p.fen, p.mate_in));
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            (mapped_idx.min(total.saturating_sub(1)), keys)
+        } else {
+            let idx = usize::from(r.read_u16()?).min(total.saturating_sub(1));
+            let cnt = usize::from(r.read_u16()?);
+            if cnt > 2048 {
+                return Err(SaveError::InvalidData);
+            }
+            let mut keys = Vec::with_capacity(cnt);
+            for _ in 0..cnt {
+                keys.push(r.read_u64()?);
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            (idx, keys)
+        };
 
         self.cancel_ai();
         self.mode = mode;
@@ -1926,26 +2526,42 @@ impl Game for ChessGame {
         self.player_is_white = player_is_white;
         self.puzzle_idx = puzzle_idx;
         self.puzzle_side = parsed_board.side;
-        self.puzzles_solved_mask = solved_mask;
+        self.solved_keys = solved_keys;
         self.start_fen = start_fen;
         self.replay_from_start(&loaded_moves);
-        self.mate_step = if self.mode == ChessMode::Mate && !self.moves.is_empty() {
-            1
+        self.mate_step = if self.mode == ChessMode::Mate {
+            self.moves.len().div_ceil(2).min(usize::from(u8::MAX)) as u8
         } else {
             0
         };
-        if self.mode == ChessMode::Mate && self.board.is_checkmate() {
-            self.outcome = Some(GameOutcome::MateSolved);
+        if self.mode == ChessMode::Mate {
+            let mate_in = self.puzzle_at(self.puzzle_idx).mate_in;
+            self.outcome = if self.board.is_checkmate() {
+                if self.board.side != self.human_color() {
+                    Some(GameOutcome::MateSolved)
+                } else {
+                    Some(GameOutcome::MateFailed(MateFailReason::Checkmated))
+                }
+            } else if self.board.legal_moves().len == 0 {
+                Some(GameOutcome::MateFailed(MateFailReason::Stalemate))
+            } else if self.board.is_insufficient_material()
+                || self.board.halfmove >= 100
+                || self.is_threefold()
+            {
+                Some(GameOutcome::MateFailed(MateFailReason::Draw))
+            } else if self.board.side != self.human_color() && self.mate_step >= mate_in {
+                Some(GameOutcome::MateFailed(MateFailReason::OutOfMoves(mate_in)))
+            } else {
+                None
+            };
         }
         self.paused = false;
         self.tt = None;
         Ok(())
     }
-}
 
-impl ChessGame {
     pub fn takes_pending_ai(&self) -> bool {
-        self.pending_ai_spawn
+        self.pending_ai_spawn || self.pending_mate_job.is_some()
     }
 }
 
@@ -1976,7 +2592,11 @@ mod tests {
         let mut g = ChessGame::new();
         g.difficulty = Difficulty::Hard;
         g.player_is_white = false;
-        g.puzzles_solved_mask = 0b101101;
+        let k1 = g.puzzle_at(0).key;
+        let k85 = g.puzzle_at(85).key;
+        g.mark_solved(k1);
+        g.mark_solved(k85);
+        g.puzzle_idx = 85;
         g.commit_move_raw(Move::new(12, 28, board::FLAG_DOUBLE_PUSH), false);
         g.commit_move_raw(Move::new(52, 36, board::FLAG_DOUBLE_PUSH), false);
         let expected_fen = g.board.to_fen();
@@ -1991,8 +2611,279 @@ mod tests {
         assert_eq!(r.remaining(), 0);
         assert_eq!(g2.difficulty, Difficulty::Hard);
         assert!(!g2.player_is_white);
-        assert_eq!(g2.puzzles_solved_mask, 0b101101);
+        assert_eq!(g2.puzzle_idx, 85);
+        assert!(g2.is_solved(k1));
+        assert!(g2.is_solved(k85));
+        assert_eq!(g2.solved_count(), 2);
         assert_eq!(g2.moves.len(), 2);
         assert_eq!(g2.board.to_fen(), expected_fen);
+    }
+
+    #[test]
+    fn chess_v3_save_migrates_solved_mask_and_index() {
+        let mut w = Writer::new();
+        w.write_u8(ChessMode::Mate as u8);
+        w.write_u8(Difficulty::Med as u8);
+        w.write_bool(true);
+        let v3_m2_fen = MATE_PUZZLES[42].fen; // legacy index 20 (18 + 2)
+        w.write_bytes(v3_m2_fen.as_bytes());
+        w.write_u16(0);
+        w.write_u8(20);
+        // Solved bits 1 (M1 #1) and 19 (legacy M2 #1 -> v4 #41)
+        w.write_u64((1u64 << 1) | (1u64 << 19));
+        let bytes = w.into_bytes();
+
+        let mut g = ChessGame::new();
+        let mut r = Reader::new(&bytes);
+        g.load_versioned(&mut r, 3).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(g.puzzle_idx, 42);
+        assert!(g.is_solved(puzzle_key(MATE_PUZZLES[1].fen, MATE_PUZZLES[1].mate_in)));
+        assert!(g.is_solved(puzzle_key(MATE_PUZZLES[41].fen, MATE_PUZZLES[41].mate_in)));
+        assert_eq!(g.solved_count(), 2);
+    }
+
+    #[test]
+    fn tier_jump_cycles_m1_m2_m3_and_custom() {
+        let mut g = ChessGame::new();
+        g.load_mate_puzzle(0);
+        g.jump_next_tier();
+        assert_eq!(g.puzzle_idx, 40);
+        g.jump_next_tier();
+        assert_eq!(g.puzzle_idx, 75);
+        g.jump_next_tier();
+        assert_eq!(g.puzzle_idx, 0);
+
+        g.custom_puzzles.push(CustomPuzzle {
+            title: "My Custom".to_string(),
+            fen: MATE_PUZZLES[0].fen.to_string(),
+            mate_in: 1,
+        });
+        g.load_mate_puzzle(75);
+        g.jump_next_tier();
+        assert_eq!(g.puzzle_idx, 100);
+        assert!(g.puzzle_at(100).is_custom);
+        g.jump_next_tier();
+        assert_eq!(g.puzzle_idx, 0);
+    }
+
+    #[test]
+    fn mate_mode_allows_playing_out_wrong_line_then_fails_and_undos() {
+        let mut g = ChessGame::new();
+        g.on_activate();
+        g.load_mate_puzzle(93);
+        assert_eq!(g.puzzle_at(93).title, "Black Rook & King");
+        assert_eq!(g.puzzle_at(93).mate_in, 3);
+
+        // User's wrong Move 1 from screenshot (Ke3-f3): accepted, queues defender reply for M2 left.
+        let kf3 = g
+            .board
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .find(|m| m.uci() == "e3f3")
+            .copied()
+            .unwrap();
+        g.try_human_move(kf3.src_sq(), kf3.to_sq(), None, false);
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 1);
+        assert!(g.toast.is_none());
+        assert!(matches!(
+            g.pending_mate_job,
+            Some(PendingMateJob::Reply { rem_after: 2 })
+        ));
+
+        // Simulate async worker reply -> pending_mate_reply -> defender moves after short delay.
+        let cancel = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new();
+        let mut b_copy = g.board.clone();
+        let mut budget = MateBudget::test_budget(&cancel);
+        let rep = ai::best_puzzle_reply(&mut b_copy, 2, &mut budget, &mut tt).unwrap();
+        g.pending_mate_job = None;
+        g.ai_thinking = true;
+        g.apply_mate_result(
+            g.generation,
+            ChessMateResult::Reply { reply: Some(rep.0) },
+            Some(Box::new(tt)),
+        );
+        assert!(g.pending_mate_reply.is_some());
+        for _ in 0..4 {
+            g.update(0.05);
+        }
+        assert!(g.outcome.is_none());
+        assert_eq!(g.board.side, Color::Black);
+
+        // Move 2 (non-mate): accepted, defender replies synchronously for rem_after == 1.
+        let mv2 = g
+            .board
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&m| {
+                let mut tmp = g.board.clone();
+                let _ = tmp.make_move(m);
+                !tmp.is_checkmate()
+            })
+            .unwrap();
+        g.try_human_move(mv2.src_sq(), mv2.to_sq(), None, false);
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 2);
+        assert!(g.toast.is_none());
+        assert!(g.pending_mate_reply.is_some());
+        for _ in 0..4 {
+            g.update(0.05);
+        }
+        assert!(g.outcome.is_none());
+        assert_eq!(g.board.side, Color::Black);
+
+        // Move 3 (non-mate): now runs out of moves and reports MateFailed(OutOfMoves(3)).
+        let mv3 = g
+            .board
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&m| {
+                let mut tmp = g.board.clone();
+                let _ = tmp.make_move(m);
+                !tmp.is_checkmate()
+            })
+            .unwrap();
+        g.try_human_move(mv3.src_sq(), mv3.to_sq(), None, false);
+        assert!(matches!(
+            g.outcome,
+            Some(GameOutcome::MateFailed(MateFailReason::OutOfMoves(3)))
+        ));
+        assert!(
+            g.toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("Not mate in 3"))
+        );
+
+        // Undo 3 -> 2 -> 1 -> start restores exact step and board.
+        assert!(g.undo());
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 2);
+        assert_eq!(g.moves.len(), 4);
+        assert_eq!(g.board.side, Color::Black);
+
+        assert!(g.undo());
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 1);
+        assert_eq!(g.moves.len(), 2);
+
+        assert!(g.undo());
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 0);
+        assert!(g.moves.is_empty());
+        assert_eq!(g.board.to_fen(), g.puzzle_at(93).fen);
+    }
+
+    #[test]
+    fn mate_mode_solves_m2_handles_hint_offline_and_stalemate() {
+        let cancel = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new();
+
+        // Part A: Solve M2 puzzle (#40 Rook Roller) cleanly across 2 moves.
+        let mut g = ChessGame::new();
+        g.on_activate();
+        g.load_mate_puzzle(40);
+        assert_eq!(g.puzzle_at(40).mate_in, 2);
+
+        let mut bud = MateBudget::test_budget(&cancel);
+        let m1 = ai::find_forced_mate(&mut g.board.clone(), 2, &mut bud, &mut tt).unwrap();
+        g.try_human_move(m1.src_sq(), m1.to_sq(), None, false);
+        assert!(g.outcome.is_none());
+        assert_eq!(g.mate_step, 1);
+        assert!(g.pending_mate_reply.is_some());
+        for _ in 0..6 {
+            g.update(0.05);
+        }
+        assert!(g.outcome.is_none());
+        assert_eq!(g.board.side, g.human_color());
+
+        let m2 = ai::find_mate_in_1(&mut g.board.clone()).unwrap();
+        g.try_human_move(m2.src_sq(), m2.to_sq(), None, false);
+        assert_eq!(g.outcome, Some(GameOutcome::MateSolved));
+        assert!(g.is_solved(g.puzzle_at(40).key));
+
+        // Part B: Hint when off mate line on Move 2 informs user to Undo/Retry.
+        g.load_mate_puzzle(40);
+        let bad_m1 = g
+            .board
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&m| !ai::is_forced_mate_move(&mut g.board.clone(), m, 2, &mut bud, &mut tt))
+            .unwrap();
+        g.try_human_move(bad_m1.src_sq(), bad_m1.to_sq(), None, false);
+        for _ in 0..6 {
+            g.update(0.05);
+        }
+        g.trigger_hint();
+        assert!(g.hint.is_none());
+        assert!(
+            g.toast
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("Undo"))
+        );
+
+        // Part C: Hint after failing M1 auto-undoes back to Move 1 and highlights solution.
+        g.load_mate_puzzle(0);
+        let bad_m1_0 = g
+            .board
+            .legal_moves()
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&m| {
+                let mut tmp = g.board.clone();
+                let _ = tmp.make_move(m);
+                !tmp.is_checkmate()
+            })
+            .unwrap();
+        g.try_human_move(bad_m1_0.src_sq(), bad_m1_0.to_sq(), None, false);
+        assert!(matches!(
+            g.outcome,
+            Some(GameOutcome::MateFailed(MateFailReason::OutOfMoves(1)))
+        ));
+        g.trigger_hint();
+        assert!(g.outcome.is_none());
+        assert!(g.moves.is_empty());
+        assert!(g.hint.is_some());
+
+        // Part D: Stalemate detection + SAVE_VERSION = 4 roundtrip of MateFailed.
+        g.custom_puzzles.push(CustomPuzzle {
+            title: "Stalemate Test".to_string(),
+            fen: "7k/8/5K2/6Q1/8/8/8/8 w - - 0 1".to_string(),
+            mate_in: 2,
+        });
+        g.load_mate_puzzle(100);
+        // Qg5-g6 (38 -> 46) stalemates Kh8.
+        g.try_human_move(38, 46, None, false);
+        assert!(matches!(
+            g.outcome,
+            Some(GameOutcome::MateFailed(MateFailReason::Stalemate))
+        ));
+
+        let mut w = Writer::new();
+        g.save(&mut w);
+        let bytes = w.into_bytes();
+        let mut g2 = ChessGame::new();
+        g2.custom_puzzles.push(CustomPuzzle {
+            title: "Stalemate Test".to_string(),
+            fen: "7k/8/5K2/6Q1/8/8/8/8 w - - 0 1".to_string(),
+            mate_in: 2,
+        });
+        let mut r = Reader::new(&bytes);
+        g2.load(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(g2.mate_step, 1);
+        assert!(matches!(
+            g2.outcome,
+            Some(GameOutcome::MateFailed(MateFailReason::Stalemate))
+        ));
     }
 }

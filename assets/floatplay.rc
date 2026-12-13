@@ -1,19 +1,21 @@
 1 ICON "assets/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION     0,2,0,0
-PRODUCTVERSION  0,2,0,0
+FILEVERSION     0,2,1,0
+PRODUCTVERSION  0,2,1,0
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
         BLOCK "040904B0"
         BEGIN
+            VALUE "CompanyName",      "RetsardCo"
             VALUE "FileDescription",  "FloatPlay"
-            VALUE "FileVersion",      "0.2.0"
+            VALUE "FileVersion",      "0.2.1"
             VALUE "InternalName",     "floatplay"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 RetsardCo (Apache-2.0)"
             VALUE "OriginalFilename", "floatplay.exe"
             VALUE "ProductName",      "FloatPlay"
-            VALUE "ProductVersion",   "0.2.0"
+            VALUE "ProductVersion",   "0.2.1"
         END
     END
     BLOCK "VarFileInfo"

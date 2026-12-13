@@ -279,7 +279,7 @@ impl App {
             (100, false)
         };
         if version >= 3 {
-            self.chess.load(&mut r)?;
+            self.chess.load_versioned(&mut r, version)?;
         }
         self.active_game = active_game;
         self.pinned = pinned;
@@ -696,6 +696,21 @@ impl ApplicationHandler<AppEvent> for App {
                     w.request_redraw();
                 }
             }
+            AppEvent::ChessMateResult {
+                generation,
+                result,
+                tt,
+            } => {
+                self.chess.apply_mate_result(generation, result, tt);
+                if self.chess.take_save_requested() {
+                    self.save_to_disk();
+                }
+                if self.visible
+                    && let Some(w) = &self.window
+                {
+                    w.request_redraw();
+                }
+            }
             AppEvent::SaveAndQuit => {
                 self.save_to_disk();
                 self.write_perf_log();
@@ -817,6 +832,7 @@ impl ApplicationHandler<AppEvent> for App {
                         ChromeHit::Yellow => {
                             if self.active_game_ref().is_paused() {
                                 self.active_game_mut().resume();
+                                self.maybe_kick_chess_ai();
                             } else {
                                 self.active_game_mut().pause();
                             }
