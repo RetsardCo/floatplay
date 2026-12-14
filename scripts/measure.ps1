@@ -63,6 +63,7 @@ $OrigAppData = $env:APPDATA
 $FakeAppData = Join-Path $TmpDir "appdata"
 New-Item -ItemType Directory -Force $FakeAppData | Out-Null
 $env:APPDATA = $FakeAppData
+$env:FLOATPLAY_NO_AUTOSTART = "1"
 
 # 1. Visible launch: startup time (C8), active Runner RAM (C2), CPU% (C4), frame time p50/p99 (C5)
 $env:FLOATPLAY_STARTUP_LOG = $StartupLog
@@ -141,6 +142,7 @@ if ($hHelper -ne [IntPtr]::Zero) {
 if (-not $hProc.HasExited) { Stop-Process -Id $hProc.Id -Force -ErrorAction SilentlyContinue }
 
 $env:APPDATA = $OrigAppData
+Remove-Item Env:FLOATPLAY_NO_AUTOSTART -ErrorAction SilentlyContinue
 $exeMB = [math]::Round((Get-Item $ExeFull).Length / 1MB, 2)
 
 Write-Host "=== FloatPlay Measurement ($(if ($M0) { 'M0 Shell' } else { 'Release' })) ==="

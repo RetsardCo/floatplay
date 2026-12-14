@@ -626,14 +626,19 @@ pub fn private_memory_bytes() -> u64 {
     if ok != 0 { pmc.PrivateUsage as u64 } else { 0 }
 }
 
-pub fn is_autostart_enabled() -> bool {
+fn autostart_command_for(exe: &std::path::Path) -> String {
+    format!("\"{}\" --hidden", exe.display())
+}
+
+fn read_autostart_value() -> Option<String> {
     let subkey = wide_null(RUN_SUBKEY);
     let value_name = wide_null(RUN_VALUE_NAME);
     let mut hkey: HKEY = null_mut();
     let res = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if res != 0 {
-        return false;
+        return None;
     }
+
     let mut reg_type: u32 = 0;
     let mut cb_data: u32 = 0;
     let query = unsafe {
@@ -646,10 +651,50 @@ pub fn is_autostart_enabled() -> bool {
             &mut cb_data,
         )
     };
+    let value = if query == 0 && reg_type == REG_SZ && cb_data > 2 && cb_data <= 65_536 {
+        let mut buf = vec![0u16; (cb_data as usize).div_ceil(2)];
+        let mut read_bytes = (buf.len() * size_of::<u16>()) as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                null(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut read_bytes,
+            )
+        };
+        if rc2 == 0 && reg_type == REG_SZ {
+            let wchar_len = (read_bytes as usize / size_of::<u16>()).min(buf.len());
+            let slice = &buf[..wchar_len];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            String::from_utf16(&slice[..end])
+                .ok()
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     unsafe {
         RegCloseKey(hkey);
     }
-    query == 0 && reg_type == REG_SZ && cb_data > 2
+    value
+}
+
+pub fn is_autostart_enabled() -> bool {
+    read_autostart_value().is_some()
+}
+
+pub fn ensure_autostart_enabled() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let expected = autostart_command_for(&exe);
+    if read_autostart_value().as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+    set_autostart(true)
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -671,7 +716,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
     let result = if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let cmd = format!("\"{}\" --hidden", exe.display());
+        let cmd = autostart_command_for(&exe);
         let wide = wide_null(&cmd);
         let bytes_len = (wide.len() * size_of::<u16>()) as u32;
         let rc = unsafe {
@@ -707,7 +752,9 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_opacity_pct;
+    use std::path::Path;
+
+    use super::{autostart_command_for, effective_opacity_pct};
 
     #[test]
     fn effective_opacity_respects_ghost_and_clamping() {
@@ -716,5 +763,13 @@ mod tests {
         assert_eq!(effective_opacity_pct(75, false), 75);
         assert_eq!(effective_opacity_pct(30, true), 30);
         assert_eq!(effective_opacity_pct(5, false), 20);
+    }
+
+    #[test]
+    fn autostart_command_quotes_exe_path_and_passes_hidden() {
+        assert_eq!(
+            autostart_command_for(Path::new(r"C:\My Apps\floatplay.exe")),
+            "\"C:\\My Apps\\floatplay.exe\" --hidden"
+        );
     }
 }

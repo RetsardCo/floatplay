@@ -38,6 +38,7 @@ pub struct App {
     pinned: bool,
     ghost_mode: bool,
     opacity_pct: u8,
+    autostart: bool,
     startup_logged: bool,
     dump_written: bool,
     perf_log_path: Option<String>,
@@ -86,6 +87,7 @@ impl App {
             pinned: true,
             ghost_mode: false,
             opacity_pct: 100,
+            autostart: true,
             startup_logged: false,
             dump_written: false,
             perf_log_path,
@@ -123,6 +125,9 @@ impl App {
             && let Err(err) = app.load_from_path(&path)
         {
             eprintln!("FloatPlay: ignoring invalid/old save ({err:?}), starting fresh.");
+        }
+        if app.autostart && should_sync_autostart() {
+            let _ = win::ensure_autostart_enabled();
         }
         app.sync_menu_state();
         app
@@ -253,6 +258,7 @@ impl App {
         w.write_u8(self.opacity_pct);
         w.write_bool(self.ghost_mode);
         self.chess.save(&mut w);
+        w.write_bool(self.autostart);
         save::save_atomic(path, &w.into_bytes())
     }
 
@@ -281,11 +287,13 @@ impl App {
         if version >= 3 {
             self.chess.load_versioned(&mut r, version)?;
         }
+        let autostart = decode_autostart_flag(version, &mut r)?;
         self.active_game = active_game;
         self.pinned = pinned;
         self.saved_pos = saved_pos;
         self.opacity_pct = opacity_pct;
         self.ghost_mode = ghost_mode;
+        self.autostart = autostart;
         Ok(())
     }
 
@@ -645,8 +653,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::ToggleAutostart => {
-                let enabled = win::is_autostart_enabled();
-                let _ = win::set_autostart(!enabled);
+                let next = !win::is_autostart_enabled();
+                if win::set_autostart(next).is_ok() {
+                    self.autostart = next;
+                    self.save_to_disk();
+                }
             }
             AppEvent::ChoosePuzzleImage => {
                 self.launch_image_worker("--pick-image", self.main_hwnd_raw().to_string());
@@ -1217,6 +1228,22 @@ fn render_one_dump(
     canvas.write_bmp(path)
 }
 
+fn should_sync_autostart() -> bool {
+    !cfg!(test)
+        && std::env::var_os("FLOATPLAY_NO_AUTOSTART").is_none()
+        && std::env::var_os("FLOATPLAY_PERF_LOG").is_none()
+        && std::env::var_os("FLOATPLAY_STARTUP_LOG").is_none()
+        && std::env::var_os("FLOATPLAY_DUMP").is_none()
+}
+
+fn decode_autostart_flag(version: u16, r: &mut Reader<'_>) -> Result<bool, SaveError> {
+    if version >= 5 {
+        r.read_bool()
+    } else {
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,6 +1299,7 @@ mod tests {
         w.write_u8(50);
         w.write_bool(true);
         c.save(&mut w);
+        w.write_bool(false);
         save::save_atomic(&save_path, &w.into_bytes()).unwrap();
 
         // Read back into fresh game instances via Reader
@@ -1308,6 +1336,7 @@ mod tests {
         let mut cw2 = Writer::new();
         c2.save(&mut cw2);
         assert_eq!(cw2.into_bytes(), c_bytes);
+        assert!(!decode_autostart_flag(ver, &mut rd).unwrap());
         assert_eq!(rd.remaining(), 0);
 
         // Corrupt file on disk -> load_file fails safely
@@ -1321,5 +1350,41 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::marker::PhantomData::<EventLoop<AppEvent>>;
+    }
+
+    #[test]
+    fn v4_save_defaults_autostart_to_true_and_v5_persists_opt_out() {
+        // Legacy v4 envelope (no trailing autostart bool) defaults autostart to true.
+        let payload_v4 = [42u8];
+        let mut raw_v4 = Vec::new();
+        raw_v4.extend_from_slice(b"FPLY");
+        raw_v4.extend_from_slice(&4u16.to_le_bytes());
+        raw_v4.extend_from_slice(&(payload_v4.len() as u32).to_le_bytes());
+        raw_v4.extend_from_slice(&payload_v4);
+        let mut hash: u32 = 0x811C_9DC5;
+        for &b in &raw_v4[4..] {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        raw_v4.extend_from_slice(&hash.to_le_bytes());
+
+        let (ver4, dec4) = save::decode_envelope(&raw_v4).unwrap();
+        assert_eq!(ver4, 4);
+        let mut r4 = Reader::new(dec4);
+        assert_eq!(r4.read_u8().unwrap(), 42);
+        assert!(decode_autostart_flag(ver4, &mut r4).unwrap());
+        assert_eq!(r4.remaining(), 0);
+
+        // Current v5 envelope persists user opt-out (false).
+        let mut w5 = Writer::new();
+        w5.write_u8(42);
+        w5.write_bool(false);
+        let raw_v5 = save::encode_envelope(&w5.into_bytes());
+        let (ver5, dec5) = save::decode_envelope(&raw_v5).unwrap();
+        assert_eq!(ver5, 5);
+        let mut r5 = Reader::new(dec5);
+        assert_eq!(r5.read_u8().unwrap(), 42);
+        assert!(!decode_autostart_flag(ver5, &mut r5).unwrap());
+        assert_eq!(r5.remaining(), 0);
     }
 }

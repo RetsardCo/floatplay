@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"FPLY";
-pub const SAVE_VERSION: u16 = 4;
+pub const SAVE_VERSION: u16 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
@@ -337,6 +337,21 @@ mod tests {
         raw.extend_from_slice(&crc.to_le_bytes());
         let (ver, decoded) = decode_envelope(&raw).expect("v3 save should decode");
         assert_eq!(ver, 3);
+        assert_eq!(decoded, &payload);
+    }
+
+    #[test]
+    fn v4_envelope_decodes_cleanly() {
+        let payload = [4u8, 5, 6, 7, 8, 9];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.extend_from_slice(&4u16.to_le_bytes());
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        let crc = fnv1a_32(&raw[4..]);
+        raw.extend_from_slice(&crc.to_le_bytes());
+        let (ver, decoded) = decode_envelope(&raw).expect("v4 save should decode");
+        assert_eq!(ver, 4);
         assert_eq!(decoded, &payload);
     }
 }
